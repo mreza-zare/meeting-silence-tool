@@ -85,7 +85,16 @@ def cmd_scan(args) -> int:
     if not MODEL_PATH.is_file():
         print(f"ERROR: Silero VAD model not found: {MODEL_PATH}")
         return 2
-    roots = args.paths if args.paths else list(DEFAULT_ROOTS)
+    roots = list(args.paths)
+    if args.paths_file:
+        try:
+            with open(args.paths_file, "r", encoding="utf-8-sig") as fh:
+                roots += [ln.strip() for ln in fh if ln.strip()]
+        except OSError as exc:
+            print(f"ERROR: cannot read paths file: {exc}")
+            return 2
+    if not roots:
+        roots = list(DEFAULT_ROOTS)
     if not roots:
         print("No input paths given. Pass one or more folders/files, e.g. "
               "`python silence_tool.py scan \"D:\\Meetings\"`, or set MEETING_SILENCE_ROOTS "
@@ -213,6 +222,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("scan", help="analyze media files, save cache, build reports")
     sp.add_argument("paths", nargs="*", help="folders/files to scan (default: MEETING_SILENCE_ROOTS if set)")
+    sp.add_argument("--paths-file", default=None,
+                    help="read additional folders/files to scan from a UTF-8 text file (one path per line)")
     sp.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD,
                     help="Silero VAD speech probability threshold (default 0.5)")
     sp.add_argument("--workers", type=int, default=DEFAULT_WORKERS,

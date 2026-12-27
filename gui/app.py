@@ -13,13 +13,14 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent.parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from st_core import fmt_clock, fmt_hms, natural_key  # noqa: E402
+from st_core import discover, fmt_clock, fmt_hms, natural_key  # noqa: E402
 
 from PyQt5.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QUrl  # noqa: E402
 from PyQt5.QtGui import QColor, QDesktopServices, QFont, QIcon  # noqa: E402
@@ -155,6 +156,7 @@ class MainWindow(QMainWindow):
         self.cancelling = False
         self.out_buf = ""
         self.report: dict | None = None
+        self._paths_file: str | None = None
 
         self.setWindowTitle("بررسی سکوت جلسات")
         if ICON_PATH.is_file():
@@ -248,8 +250,56 @@ class MainWindow(QMainWindow):
         # Tabs
         self.tabs = QTabWidget()
         outer.addWidget(self.tabs, 1)
-        self.tabs.addTab(self._build_results_tab(), "نتیجه‌ها")
-        self.tabs.addTab(self._build_log_tab(), "گزارش اجرا")
+        self.tab_inputs = self._build_input_files_tab()
+        self.tab_results = self._build_results_tab()
+        self.tab_log = self._build_log_tab()
+        self.tabs.addTab(self.tab_inputs, "فایل‌های قابل بررسی")
+        self.tabs.addTab(self.tab_results, "نتیجه‌ها")
+        self.tabs.addTab(self.tab_log, "گزارش اجرا")
+
+    def _build_input_files_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(9)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.select_all_btn = QPushButton("انتخاب همه")
+        self.select_all_btn.setToolTip("تیک همه فایل‌های فهرست را می‌زند.")
+        self.select_all_btn.clicked.connect(lambda: self._set_all_checked(True))
+        bar.addWidget(self.select_all_btn)
+        self.select_none_btn = QPushButton("هیچ‌کدام")
+        self.select_none_btn.setToolTip("تیک همه فایل‌ها را برمی‌دارد.")
+        self.select_none_btn.clicked.connect(lambda: self._set_all_checked(False))
+        self.select_all_btn.setEnabled(False)
+        self.select_none_btn.setEnabled(False)
+        bar.addWidget(self.select_none_btn)
+        self.checked_count_label = QLabel("", objectName="muted")
+        bar.addWidget(self.checked_count_label)
+        bar.addStretch(1)
+        lay.addLayout(bar)
+
+        self.input_stack = QStackedWidget()
+        self.input_empty = QLabel(
+            "هنوز پوشه‌ای انتخاب نشده است.\n"
+            "با دکمه «انتخاب پوشه…» پوشه ضبط‌ها را انتخاب کنید (یا داخل پنجره بکشید و رها کنید) "
+            "تا فایل‌های قابل‌بررسی آن با مربع انتخاب نمایش داده شوند.",
+            objectName="emptyState")
+        self.input_empty.setAlignment(Qt.AlignCenter)
+        self.input_empty.setWordWrap(True)
+        self.input_stack.addWidget(self.input_empty)
+
+        self.input_table = self._make_table(["انتخاب", "نام فایل", "زیرپوشه"])
+        ih = self.input_table.horizontalHeader()
+        ih.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        ih.setSectionResizeMode(1, QHeaderView.Stretch)
+        ih.setSectionResizeMode(2, QHeaderView.Stretch)
+        self.input_table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.input_table.itemChanged.connect(self._on_input_item_changed)
+        self.input_stack.addWidget(self.input_table)
+        lay.addWidget(self.input_stack, 1)
+        return page
 
     def _stat_card(self, key: str) -> tuple[QFrame, QLabel]:
         frame = QFrame(objectName="stat")
@@ -401,9 +451,95 @@ class MainWindow(QMainWindow):
         self.path_edit.setText(folder)
         self.path_edit.setCursorPosition(0)
         self.path_edit.setToolTip(folder)
+        files = self._populate_folder_files(folder)
+        if files:
+            self.status_label.setText(
+                f"{len(files):,} فایل قابل بررسی در این پوشه پیدا شد؛ فایل‌های موردنظر را تیک بزنید و «شروع بررسی» را بزنید.")
+        else:
+            self.status_label.setText("در پوشه انتخاب‌شده فایل صوتی یا ویدئویی قابل‌بررسی پیدا نشد.")
         if self.report is not None:
             self._update_summary()
             self._populate_files()
+
+    def _populate_folder_files(self, folder: str) -> list[str]:
+        self.input_table.blockSignals(True)
+        self.input_table.setRowCount(0)
+        try:
+            files = [str(p) for p in discover([folder])] if folder and Path(folder).is_dir() else []
+        except Exception:
+            files = []
+        if not files:
+            self.input_empty.setText(
+                "در این پوشه فایل صوتی یا ویدئویی قابل‌بررسی پیدا نشد.\n"
+                "پوشه دیگری انتخاب کنید.")
+            self.input_stack.setCurrentIndex(0)
+            self.input_table.blockSignals(False)
+            self._update_checked_count()
+            return files
+
+        self.input_table.setRowCount(len(files))
+        for r, full in enumerate(files):
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            chk.setCheckState(Qt.Checked)
+            chk.setData(Qt.UserRole, full)
+            chk.setToolTip(full)
+            self.input_table.setItem(r, 0, chk)
+
+            name_item = QTableWidgetItem("\u200e" + os.path.basename(full))
+            name_item.setToolTip(full)
+            fnt = name_item.font()
+            fnt.setBold(True)
+            name_item.setFont(fnt)
+            self.input_table.setItem(r, 1, name_item)
+
+            rel_dir = os.path.dirname(os.path.relpath(full, folder))
+            sub_item = QTableWidgetItem("\u200e" + (rel_dir if rel_dir else "—"))
+            sub_item.setToolTip(full)
+            sub_item.setForeground(QColor("#4b5563"))
+            self.input_table.setItem(r, 2, sub_item)
+        self.input_table.blockSignals(False)
+        self.input_stack.setCurrentIndex(1)
+        self._update_checked_count()
+        return files
+
+    def _checked_files(self) -> list[str]:
+        out = []
+        for r in range(self.input_table.rowCount()):
+            it = self.input_table.item(r, 0)
+            if it is not None and it.checkState() == Qt.Checked:
+                p = it.data(Qt.UserRole)
+                if p:
+                    out.append(str(p))
+        return out
+
+    def _set_all_checked(self, checked: bool) -> None:
+        if self.running or self.input_table.rowCount() == 0:
+            return
+        self.input_table.blockSignals(True)
+        state = Qt.Checked if checked else Qt.Unchecked
+        for r in range(self.input_table.rowCount()):
+            it = self.input_table.item(r, 0)
+            if it is not None:
+                it.setCheckState(state)
+        self.input_table.blockSignals(False)
+        self._update_checked_count()
+
+    def _on_input_item_changed(self, item) -> None:
+        if item is not None and item.column() == 0:
+            self._update_checked_count()
+
+    def _update_checked_count(self) -> None:
+        total = self.input_table.rowCount()
+        checked = len(self._checked_files()) if total else 0
+        if total:
+            self.checked_count_label.setText(f"{checked:,} از {total:,} فایل انتخاب شده")
+        else:
+            self.checked_count_label.setText("")
+        can_edit = total > 0 and not self.running
+        self.select_all_btn.setEnabled(can_edit)
+        self.select_none_btn.setEnabled(can_edit)
+        self.input_table.setEnabled(not self.running)
 
     def choose_folder(self) -> None:
         start = self.path_edit.text().strip()
@@ -418,7 +554,7 @@ class MainWindow(QMainWindow):
         if folder:
             self._set_folder(folder)
             self._save_settings()
-            self.status_label.setText("پوشه انتخاب شد. برای شروع «شروع بررسی» را بزنید.")
+            self.tabs.setCurrentWidget(self.tab_inputs)
 
     # ------------------------------------------------------------- report
     def load_report(self, sync_spin: bool = False) -> None:
@@ -650,6 +786,14 @@ class MainWindow(QMainWindow):
         sb = self.log.verticalScrollBar()
         sb.setValue(sb.maximum())
 
+    def _cleanup_paths_file(self) -> None:
+        if self._paths_file:
+            try:
+                os.remove(self._paths_file)
+            except OSError:
+                pass
+            self._paths_file = None
+
     def start_scan(self) -> None:
         if self.running:
             return
@@ -657,22 +801,45 @@ class MainWindow(QMainWindow):
         if not folder or not Path(folder).is_dir():
             QMessageBox.warning(self, "پوشه نامعتبر", "ابتدا یک پوشه معتبر انتخاب کنید.")
             return
+        total_files = self.input_table.rowCount()
+        if total_files == 0:
+            QMessageBox.warning(
+                self, "فایلی نیست", "در پوشه انتخاب‌شده فایل صوتی یا ویدئویی قابل‌بررسی پیدا نشد.")
+            return
+        selected = self._checked_files()
+        if not selected:
+            QMessageBox.warning(
+                self, "فایلی انتخاب نشده",
+                "هیچ فایلی تیک نخورده است. حداقل یک فایل را انتخاب کنید یا «انتخاب همه» را بزنید.")
+            self.tabs.setCurrentWidget(self.tab_inputs)
+            return
         if not SCRIPT.is_file():
             QMessageBox.critical(self, "فایل پیدا نشد", f"فایل برنامه پیدا نشد:\n{SCRIPT}")
             return
 
         self._save_settings()
         minutes = int(self.spin_min.value())
+        self._cleanup_paths_file()
+        try:
+            fd, paths_file = tempfile.mkstemp(prefix="meeting-silence-paths-", suffix=".txt")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(selected) + "\n")
+        except OSError as exc:
+            QMessageBox.critical(self, "خطا", f"نوشتن فهرست فایل‌ها ممکن نشد:\n{exc}")
+            return
+        self._paths_file = paths_file
         args = [
             "-u", str(SCRIPT), "scan",
             "--min-silence", f"{minutes}m",
             "--workers", "4",
-            "--", folder,
+            "--paths-file", paths_file,
         ]
         self.out_buf = ""
         self.cancelling = False
         self.log.clear()
-        self._append_log(f"$ python silence_tool.py scan --min-silence {minutes}m --workers 4 -- \"{folder}\"")
+        self._append_log(
+            f"$ python silence_tool.py scan --min-silence {minutes}m --workers 4 "
+            f"--paths-file <{len(selected)} of {total_files} selected files>")
         self._append_log("")
 
         self.proc = QProcess(self)
@@ -697,6 +864,7 @@ class MainWindow(QMainWindow):
         self.spin_min.setEnabled(not running)
         self.start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
+        self._update_checked_count()
 
     def _on_proc_output(self) -> None:
         if self.proc is None:
@@ -742,6 +910,7 @@ class MainWindow(QMainWindow):
 
     def _on_proc_error(self, err) -> None:
         if err == QProcess.FailedToStart:
+            self._cleanup_paths_file()
             self._set_running(False)
             self.progress.setRange(0, 1)
             self.progress.setValue(0)
@@ -787,6 +956,7 @@ class MainWindow(QMainWindow):
             if self.out_buf.strip():
                 self._handle_line(self.out_buf.rstrip("\r"))
                 self.out_buf = ""
+        self._cleanup_paths_file()
         self._set_running(False)
         self.stop_btn.setEnabled(False)
 
@@ -798,6 +968,7 @@ class MainWindow(QMainWindow):
             self.progress.setValue(0)
             self.status_label.setText(
                 "بررسی متوقف شد. فایل‌های تکمیل‌شده در گزارش ذخیره شده‌اند؛ با شروع دوباره از همان‌جا ادامه می‌دهد.")
+            self.tabs.setCurrentWidget(self.tab_results)
         else:
             self.load_report()
             if exit_status == QProcess.NormalExit and exit_code == 0:
@@ -811,10 +982,11 @@ class MainWindow(QMainWindow):
                 if errs:
                     msg += f" ({errs} فایل تحلیل نشد؛ جزئیات در گزارش HTML)"
                 self.status_label.setText(msg)
+                self.tabs.setCurrentWidget(self.tab_results)
             else:
                 self.status_label.setText(
                     f"بررسی با خطا تمام شد (کد خروج {exit_code}). جزئیات را در تب «گزارش اجرا» ببینید.")
-                self.tabs.setCurrentIndex(1)
+                self.tabs.setCurrentWidget(self.tab_log)
         self._save_settings()
         if self.proc is not None:
             self.proc.deleteLater()
@@ -841,11 +1013,14 @@ class MainWindow(QMainWindow):
         event.ignore()
 
     def dropEvent(self, event) -> None:
+        if self.running:
+            event.ignore()
+            return
         for url in event.mimeData().urls():
             if url.isLocalFile() and Path(url.toLocalFile()).is_dir():
                 self._set_folder(url.toLocalFile())
                 self._save_settings()
-                self.status_label.setText("پوشه انتخاب شد. برای شروع «شروع بررسی» را بزنید.")
+                self.tabs.setCurrentWidget(self.tab_inputs)
                 event.acceptProposedAction()
                 return
         event.ignore()
@@ -890,6 +1065,7 @@ def main() -> int:
     folder_arg = next((a for a in sys.argv[1:] if not a.startswith("-") and Path(a).is_dir()), None)
     if folder_arg:
         win._set_folder(folder_arg)
+        win.tabs.setCurrentWidget(win.tab_inputs)
     win.show()
     if "--smoke" in sys.argv:
         QTimer.singleShot(500, app.quit)
