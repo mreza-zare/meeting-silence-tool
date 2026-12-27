@@ -512,16 +512,18 @@ def analyze_audio(path: str, threshold: float, dead_db: float, timeline_hint: fl
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     state = np.zeros((2, 1, 128), dtype=np.float32)
-    ctx = np.zeros((1, 0), dtype=np.float32)
     sr_arr = np.array(SR, dtype=np.int64)
     probs_parts = []
     db_parts = []
     pending = bytearray()
     total_samples = 0
     win_bytes = WIN * 2
+    # Reused input buffer (64-sample context + 512-sample window) to avoid per-window allocations.
+    inp = np.zeros((1, 64 + WIN), dtype=np.float32)
+    has_ctx = False  # whether inp[:64] holds the context of the previous model window
 
     def run_windows(ws):
-        nonlocal state, ctx
+        nonlocal state, has_ctx
         power = np.einsum("ij,ij->i", ws, ws) / WIN
         db = 10.0 * np.log10(power + 1e-12)
         np.clip(db, -120.0, 0.0, out=db)
@@ -531,16 +533,20 @@ def analyze_audio(path: str, threshold: float, dead_db: float, timeline_hint: fl
             if db[j] < dead_db:
                 # Digital silence: no speech possible; reset the model state.
                 state[:] = 0.0
-                ctx = np.zeros((1, 0), dtype=np.float32)
+                has_ctx = False
                 continue
             w = ws[j]
-            if ctx.shape[1]:
-                inp = np.concatenate([ctx, w[None, :]], axis=1)
+            if has_ctx:
+                inp[0, 64:] = w
+                out, state = sess.run(None, {"input": inp, "state": state, "sr": sr_arr})
+                pr[j] = out[0, 0]
+                inp[0, :64] = inp[0, -64:]
             else:
-                inp = w[None, :].astype(np.float32, copy=False)
-            out, state = sess.run(None, {"input": inp, "state": state, "sr": sr_arr})
-            pr[j] = out[0, 0]
-            ctx = inp[:, -64:].copy()
+                first = w[None, :].astype(np.float32, copy=False)
+                out, state = sess.run(None, {"input": first, "state": state, "sr": sr_arr})
+                pr[j] = out[0, 0]
+                inp[0, :64] = first[0, -64:]
+                has_ctx = True
         return pr, db.astype(np.float32)
 
     chunk_windows = 256
