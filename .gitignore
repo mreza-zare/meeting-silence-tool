@@ -1,0 +1,7 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Runtime outputs (reports, analysis cache, logs, cut plans, output media)
+reports/
+output/

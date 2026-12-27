@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Core helpers for meeting-silence-tool: probing, VAD analysis, cache, plans."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+
+APP_DIR = Path(__file__).resolve().parent
+MODEL_PATH = APP_DIR / "silero_vad.onnx"
+REPORTS_DIR = APP_DIR / "reports"
+CACHE_DIR = REPORTS_DIR / "cache"
+CUT_DONE_DIR = CACHE_DIR / "cut_done"
+LOGS_DIR = REPORTS_DIR / "logs"
+OUTPUT_DIR = APP_DIR / "output"
+SCAN_ERRORS_FILE = REPORTS_DIR / "scan_errors.json"
+
+# Optional default scan folders, e.g. MEETING_SILENCE_ROOTS="D:\Meetings;E:\More meetings".
+DEFAULT_ROOTS = [
+    p.strip()
+    for p in os.environ.get("MEETING_SILENCE_ROOTS", "").split(os.pathsep)
+    if p.strip()
+]
+MEDIA_EXTS = {
+    ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".ts",
+    ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".opus", ".flac", ".wma",
+}
+
+CACHE_VERSION = 2
+SR = 16000
+WIN = 512
+WIN_T = WIN / SR  # 32 ms
+DEAD_DB = -65.0       # windows quieter than this cannot contain speech -> skip model
+CLOSE_GAP = 0.45      # merge speech runs separated by less than this (seconds)
+VAD_PAD = 0.15        # small safety pad around speech runs (seconds)
+
+DEFAULT_MIN_SILENCE = 600.0   # 10 minutes
+DEFAULT_PAD = 0.4             # keep 0.4 s of room tone around speech when cutting
+DEFAULT_THRESHOLD = 0.5
+DEFAULT_WORKERS = 4
+
+_BIN_CACHE: dict[str, str] = {}
+
+
+def ensure_dirs() -> None:
+    for d in (REPORTS_DIR, CACHE_DIR, CUT_DONE_DIR, LOGS_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def find_bin(name: str) -> str:
+    if name in _BIN_CACHE:
+        return _BIN_CACHE[name]
+    candidates = [
+        os.environ.get(name.upper()),
+        shutil.which(name),
+        rf"D:\Shotcut\{name}.exe",
+        rf"C:\ProgramData\chocolatey\bin\{name}.exe",
+        rf"C:\ffmpeg\bin\{name}.exe",
+    ]
+    for c in candidates:
+        if c and Path(c).is_file():
+            _BIN_CACHE[name] = c
+            return c
+    raise RuntimeError(
+        f"{name} was not found. Install ffmpeg or set the {name.upper()} environment variable."
+    )
+
+
+def now_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def fmt_hms(seconds: float, always_hours: bool = False) -> str:
+    if seconds is None:
+        return "-"
+    seconds = max(0, int(round(seconds)))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h or always_hours:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def fmt_clock(seconds: float) -> str:
+    """HH:MM:SS for positions in a file."""
+    seconds = max(0, int(round(seconds)))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def natural_key(s: str):
+    parts = re.split(r"(\d+)", s or "")
+    return [(0, int(p)) if p.isdigit() else (1, p.lower()) for p in parts]
+
+
+def split_root(path: str) -> tuple[str, str]:
+    """Split an absolute path into (root folder = drive + first folder, relative path)."""
+    path = os.path.abspath(path)
+    drive, rest = os.path.splitdrive(path)
+    parts = [p for p in rest.replace("/", "\\").split("\\") if p]
+    if parts:
+        root = drive + "\\" + parts[0]
+        rel = "\\".join(parts[1:])
+    else:
+        root = drive + "\\"
+        rel = ""
+    return root, rel
+
+
+def read_json(path: Path, default=None):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def append_log(name: str, line: str) -> None:
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOGS_DIR / name, "a", encoding="utf-8") as f:
+        f.write(f"{now_iso()} {line}\n")
+
+
+# ----------------------------------------------------------------------------
+# Cache
+# ----------------------------------------------------------------------------
+
+def cache_key(path: str) -> str:
+    norm = os.path.normcase(os.path.abspath(path))
+    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def cache_path_for(path: str) -> Path:
+    return CACHE_DIR / f"{cache_key(path)}.json"
+
+
+def load_cache_entry(path: str):
+    return read_json(cache_path_for(path))
+
+
+def load_all_cache() -> list[dict]:
+    out = []
+    if not CACHE_DIR.is_dir():
+        return out
+    for f in CACHE_DIR.glob("*.json"):
+        e = read_json(f)
+        if isinstance(e, dict) and e.get("ok"):
+            out.append(e)
+    return out
+
+
+def save_cache_entry(entry: dict) -> None:
+    write_json(cache_path_for(entry["path"]), entry)
+
+
+def cache_valid(entry, path: str, st: os.stat_result, threshold: float) -> bool:
+    if not isinstance(entry, dict) or not entry.get("ok"):
+        return False
+    if entry.get("v") != CACHE_VERSION:
+        return False
+    if entry.get("size") != st.st_size:
+        return False
+    if abs(float(entry.get("mtime", -1)) - st.st_mtime) > 0.01:
+        return False
+    params = entry.get("params") or {}
+    if abs(float(params.get("threshold", -1)) - threshold) > 1e-9:
+        return False
+    if abs(float(params.get("dead_db", 999)) - DEAD_DB) > 1e-9:
+        return False
+    return True
+
+
+# ----------------------------------------------------------------------------
+# Media discovery / probing
+# ----------------------------------------------------------------------------
+
+def discover(roots: list[str]) -> list[str]:
+    found = []
+    seen = set()
+    for root in roots:
+        root = os.path.abspath(root)
+        if os.path.isfile(root):
+            if os.path.splitext(root)[1].lower() in MEDIA_EXTS:
+                k = os.path.normcase(root)
+                if k not in seen:
+                    seen.add(k)
+                    found.append(root)
+            continue
+        if not os.path.isdir(root):
+            print(f"[warn] path not found: {root}")
+            continue
+        for dp, dn, fn in os.walk(root):
+            dn[:] = [
+                d for d in dn
+                if not d.startswith(".") and d not in ("$RECYCLE.BIN", "System Volume Information")
+            ]
+            for f in fn:
+                if os.path.splitext(f)[1].lower() in MEDIA_EXTS:
+                    full = os.path.join(dp, f)
+                    k = os.path.normcase(os.path.abspath(full))
+                    if k not in seen:
+                        seen.add(k)
+                        found.append(full)
+    found.sort(key=natural_key)
+    return found
+
+
+def parse_rate(s) -> float:
+    try:
+        if not s or s in ("0/0", "N/A"):
+            return 0.0
+        if "/" in str(s):
+            a, b = str(s).split("/", 1)
+            a, b = float(a), float(b)
+            return a / b if b else 0.0
+        return float(s)
+    except Exception:
+        return 0.0
+
+
+def probe_media(path: str) -> dict:
+    ffprobe = find_bin("ffprobe")
+    r = subprocess.run(
+        [ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+        capture_output=True, timeout=180,
+    )
+    text = r.stdout.decode("utf-8", "replace").strip()
+    if not text:
+        err = r.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise RuntimeError("ffprobe failed: " + (err[-1] if err else f"rc={r.returncode}"))
+    j = json.loads(text)
+    fmt = j.get("format") or {}
+    streams = j.get("streams") or []
+    video = None
+    audio = None
+    for s in streams:
+        ctype = s.get("codec_type")
+        if ctype == "video" and video is None:
+            if not (s.get("disposition") or {}).get("attached_pic"):
+                video = s
+        elif ctype == "audio" and audio is None:
+            audio = s
+    duration = 0.0
+    try:
+        duration = float(fmt.get("duration") or 0)
+    except Exception:
+        pass
+    if duration <= 0:
+        for s in (video, audio):
+            if s and s.get("duration"):
+                try:
+                    duration = float(s["duration"])
+                    break
+                except Exception:
+                    pass
+    audio_bitrate = 0
+    if audio:
+        try:
+            audio_bitrate = int(float(audio.get("bit_rate") or 0))
+        except Exception:
+            audio_bitrate = 0
+    if not audio_bitrate:
+        try:
+            fmt_br = int(float(fmt.get("bit_rate") or 0))
+            vid_br = 0
+            if video:
+                try:
+                    vid_br = int(float(video.get("bit_rate") or 0))
+                except Exception:
+                    vid_br = 0
+            audio_bitrate = max(0, fmt_br - vid_br) if fmt_br else 0
+        except Exception:
+            audio_bitrate = 0
+    return {
+        "duration": duration,
+        "size": os.path.getsize(path),
+        "format": fmt.get("format_name", ""),
+        "has_video": video is not None,
+        "has_audio": audio is not None,
+        "video_codec": (video or {}).get("codec_name", "") or "",
+        "audio_codec": (audio or {}).get("codec_name", "") or "",
+        "width": int((video or {}).get("width") or 0),
+        "height": int((video or {}).get("height") or 0),
+        "fps": round(parse_rate((video or {}).get("avg_frame_rate") or (video or {}).get("r_frame_rate")), 3),
+        "audio_bitrate": audio_bitrate,
+        "audio_channels": int((audio or {}).get("channels") or 0),
+        "audio_sample_rate": int(float((audio or {}).get("sample_rate") or 0)),
+    }
+
+
+# ----------------------------------------------------------------------------
+# Audio analysis (Silero VAD via ONNX Runtime)
+# ----------------------------------------------------------------------------
+
+_SESSION = None
+
+
+def get_session():
+    global _SESSION
+    if _SESSION is None:
+        import onnxruntime as ort
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 1
+        so.inter_op_num_threads = 1
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        so.log_severity_level = 3
+        _SESSION = ort.InferenceSession(
+            str(MODEL_PATH), sess_options=so, providers=["CPUExecutionProvider"]
+        )
+    return _SESSION
+
+
+def merge_and_pad(runs, close_gap: float, pad: float, limit: float):
+    """Merge speech runs closer than close_gap, then pad each side by pad (clamped)."""
+    if not runs:
+        return []
+    merged = [[max(0.0, runs[0][0]), min(limit, runs[0][1])]]
+    for s, e in runs[1:]:
+        if s - merged[-1][1] < close_gap:
+            merged[-1][1] = max(merged[-1][1], min(limit, e))
+        else:
+            merged.append([max(0.0, s), min(limit, e)])
+    out = []
+    for s, e in merged:
+        s = max(0.0, s - pad)
+        e = min(limit, e + pad)
+        if e <= s:
+            continue
+        if out and s <= out[-1][1] + 1e-9:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return out
+
+
+def analyze_audio(path: str, threshold: float, dead_db: float, timeline_hint: float) -> dict:
+    """Decode audio to 16 kHz mono and run Silero VAD window by window."""
+    import numpy as np
+
+    if not MODEL_PATH.is_file():
+        raise RuntimeError(f"Silero VAD model not found: {MODEL_PATH}")
+
+    sess = get_session()
+    ffmpeg = find_bin("ffmpeg")
+    cmd = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", path,
+        "-vn", "-map", "0:a:0", "-ac", "1", "-ar", str(SR), "-f", "s16le", "-",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    state = np.zeros((2, 1, 128), dtype=np.float32)
+    ctx = np.zeros((1, 0), dtype=np.float32)
+    sr_arr = np.array(SR, dtype=np.int64)
+    probs_parts = []
+    db_parts = []
+    pending = bytearray()
+    total_samples = 0
+    win_bytes = WIN * 2
+
+    def run_windows(ws):
+        nonlocal state, ctx
+        power = np.einsum("ij,ij->i", ws, ws) / WIN
+        db = 10.0 * np.log10(power + 1e-12)
+        np.clip(db, -120.0, 0.0, out=db)
+        k = ws.shape[0]
+        pr = np.zeros(k, dtype=np.float32)
+        for j in range(k):
+            if db[j] < dead_db:
+                # Digital silence: no speech possible; reset the model state.
+                state[:] = 0.0
+                ctx = np.zeros((1, 0), dtype=np.float32)
+                continue
+            w = ws[j]
+            if ctx.shape[1]:
+                inp = np.concatenate([ctx, w[None, :]], axis=1)
+            else:
+                inp = w[None, :].astype(np.float32, copy=False)
+            out, state = sess.run(None, {"input": inp, "state": state, "sr": sr_arr})
+            pr[j] = out[0, 0]
+            ctx = inp[:, -64:].copy()
+        return pr, db.astype(np.float32)
+
+    chunk_windows = 256
+    chunk_bytes = win_bytes * chunk_windows
+    try:
+        while True:
+            data = proc.stdout.read(chunk_bytes)
+            if not data:
+                break
+            pending.extend(data)
+            nw = len(pending) // win_bytes
+            if nw:
+                arr = np.frombuffer(bytes(pending[: nw * win_bytes]), dtype="<i2")
+                del pending[: nw * win_bytes]
+                ws = arr.astype(np.float32).reshape(nw, WIN) / 32768.0
+                pr, db = run_windows(ws)
+                probs_parts.append(pr)
+                db_parts.append(db)
+                total_samples += nw * WIN
+        if len(pending) >= 2:
+            arr = np.frombuffer(bytes(pending), dtype="<i2")
+            n = len(arr)
+            w = np.zeros(WIN, dtype=np.float32)
+            w[:n] = arr.astype(np.float32) / 32768.0
+            pr, db = run_windows(w[None, :])
+            probs_parts.append(pr)
+            db_parts.append(db)
+            total_samples += n
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        rc = proc.wait()
+
+    if total_samples == 0 or not probs_parts:
+        raise RuntimeError(f"ffmpeg produced no audio samples (rc={rc})")
+
+    probs = np.concatenate(probs_parts)
+    rms_db = np.concatenate(db_parts)
+    decoded_dur = total_samples / SR
+    timeline = max(decoded_dur, float(timeline_hint or 0.0))
+
+    speech = probs >= threshold
+    flags = np.empty(len(speech) + 2, dtype=np.int8)
+    flags[0] = 0
+    flags[1:-1] = speech
+    flags[-1] = 0
+    d = np.diff(flags)
+    starts = np.flatnonzero(d == 1)
+    ends = np.flatnonzero(d == -1)
+    runs = []
+    for s, e in zip(starts, ends):
+        t0 = float(s) * WIN_T
+        t1 = min(float(e) * WIN_T, decoded_dur)
+        if t1 > t0:
+            runs.append((t0, t1))
+
+    speech_intervals = merge_and_pad(runs, CLOSE_GAP, VAD_PAD, decoded_dur)
+
+    # Gaps between speech intervals + energy stats of each gap
+    gaps = []
+    t = 0.0
+    bounds = list(speech_intervals) + [(timeline, timeline)]
+    n_win = len(rms_db)
+    for s, e in bounds:
+        s_c = min(max(float(s), 0.0), timeline)
+        if s_c - t > 0.03:
+            i0 = max(0, int(round(t / WIN_T)))
+            i1 = min(n_win, int(round(s_c / WIN_T)))
+            mean_db = peak_db = None
+            if i1 > i0:
+                seg = rms_db[i0:i1]
+                mean_db = round(float(seg.mean()), 1)
+                peak_db = round(float(seg.max()), 1)
+            elif 0 <= i0 < n_win:
+                mean_db = peak_db = round(float(rms_db[i0]), 1)
+            gaps.append([
+                round(t, 3), round(s_c, 3),
+                None if mean_db is None else round(float(mean_db), 1),
+                None if peak_db is None else round(float(peak_db), 1),
+            ])
+        t = max(t, min(float(e), timeline))
+
+    speech_seconds = sum(max(0.0, e - s) for s, e in speech_intervals)
+    noise_floor_db = round(float(np.percentile(rms_db, 10)), 1)
+    dead_pct = round(100.0 * float(np.mean(rms_db < dead_db)), 1)
+
+    return {
+        "speech_intervals": [[round(s, 3), round(e, 3)] for s, e in speech_intervals],
+        "gaps": gaps,
+        "speech_seconds": round(speech_seconds, 2),
+        "noise_floor_db": noise_floor_db,
+        "dead_pct": dead_pct,
+        "decoded_audio_duration": round(decoded_dur, 3),
+        "duration": round(timeline, 3),
+        "timeline_extended_by_probe": bool(timeline > decoded_dur + 0.25),
+    }
+
+
+def analyze_file(path: str, cfg: dict) -> dict:
+    t0 = time.time()
+    try:
+        st = os.stat(path)
+        info = probe_media(path)
+        if not info["has_audio"]:
+            return {"ok": False, "path": os.path.abspath(path), "error": "no audio stream",
+                    "elapsed": round(time.time() - t0, 1)}
+        threshold = float(cfg.get("threshold", DEFAULT_THRESHOLD))
+        res = analyze_audio(path, threshold, DEAD_DB, info["duration"])
+        entry = {
+            "v": CACHE_VERSION,
+            "ok": True,
+            "key": cache_key(path),
+            "path": os.path.abspath(path),
+            "size": st.st_size,
+            "mtime": round(st.st_mtime, 3),
+            "analyzed_at": now_iso(),
+            "elapsed_sec": round(time.time() - t0, 1),
+            "params": {
+                "threshold": threshold,
+                "dead_db": DEAD_DB,
+                "close_gap": CLOSE_GAP,
+                "vad_pad": VAD_PAD,
+                "sr": SR,
+                "win": WIN,
+                "cache_version": CACHE_VERSION,
+            },
+            "duration": res["duration"],
+            "decoded_audio_duration": res["decoded_audio_duration"],
+            "has_video": bool(info["has_video"]),
+            "has_audio": True,
+            "video_codec": info["video_codec"],
+            "audio_codec": info["audio_codec"],
+            "width": info["width"],
+            "height": info["height"],
+            "fps": info["fps"],
+            "audio_bitrate": info["audio_bitrate"],
+            "audio_channels": info["audio_channels"],
+            "audio_sample_rate": info["audio_sample_rate"],
+            "speech_intervals": res["speech_intervals"],
+            "speech_seconds": res["speech_seconds"],
+            "gaps": res["gaps"],
+            "noise_floor_db": res["noise_floor_db"],
+            "dead_pct": res["dead_pct"],
+        }
+        return entry
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "path": os.path.abspath(path),
+                "error": f"{type(exc).__name__}: {exc}", "elapsed": round(time.time() - t0, 1)}
+
+
+_WORKER_CFG: dict = {}
+
+
+def _init_worker(cfg: dict) -> None:
+    global _WORKER_CFG
+    _WORKER_CFG = dict(cfg)
+
+
+def _worker_analyze(path: str) -> dict:
+    return analyze_file(path, _WORKER_CFG)
+
+
+# ----------------------------------------------------------------------------
+# Plans (what counts as a long silence and what gets cut)
+# ----------------------------------------------------------------------------
+
+def build_plan(entry: dict, min_silence: float, pad: float, max_gap_peak_db=None) -> dict:
+    duration = float(entry.get("duration") or 0.0)
+    speech = entry.get("speech_intervals") or []
+    gaps_in = entry.get("gaps") or []
+    notes = []
+    for g in gaps_in:
+        try:
+            g0, g1, mean_db, peak_db = (list(g) + [None, None])[:4]
+            g0 = float(g0)
+            g1 = float(g1)
+        except Exception:
+            continue
+        length = g1 - g0
+        if length + 1e-6 < min_silence:
+            continue
+        c0 = 0.0 if g0 <= 1e-6 else g0 + pad
+        c1 = duration if g1 >= duration - 1e-6 else g1 - pad
+        c0 = min(max(c0, 0.0), duration)
+        c1 = min(max(c1, 0.0), duration)
+        cut_len = max(0.0, c1 - c0)
+        protected = bool(
+            max_gap_peak_db is not None and peak_db is not None and float(peak_db) > float(max_gap_peak_db)
+        )
+        do_cut = (cut_len >= 0.2) and not protected
+        notes.append({
+            "start": round(g0, 3),
+            "end": round(g1, 3),
+            "length": round(length, 3),
+            "mean_db": None if mean_db is None else round(float(mean_db), 1),
+            "peak_db": None if peak_db is None else round(float(peak_db), 1),
+            "cut_start": round(c0, 3),
+            "cut_end": round(c1, 3),
+            "cut_length": round(cut_len, 3),
+            "cut": bool(do_cut),
+            "protected": protected,
+        })
+
+    speech_seconds = sum(max(0.0, float(e) - float(s)) for s, e in speech)
+    no_speech = (not speech) or speech_seconds < 0.05
+    if no_speech:
+        for n in notes:
+            n["cut"] = False
+            n["protected"] = False
+        cuts = []
+        status = "no_speech"
+    else:
+        cuts = [[n["cut_start"], n["cut_end"]] for n in notes if n["cut"]]
+        status = "ok" if cuts else "no_silence"
+
+    cut_s = sum(c1 - c0 for c0, c1 in cuts)
+    return {
+        "status": status,
+        "duration": round(duration, 3),
+        "notes": notes,
+        "cuts": cuts,
+        "cut_seconds": round(cut_s, 3),
+        "keep_seconds": round(max(0.0, duration - cut_s), 3),
+        "speech_seconds": round(speech_seconds, 2),
+        "cut_pct": round(100.0 * cut_s / duration, 2) if duration > 0 else 0.0,
+        "gaps_count": len(notes),
+    }
+
+
+def keep_segments(duration: float, cuts: list[list[float]]) -> list[tuple[float, float]]:
+    segs = []
+    t = 0.0
+    for c0, c1 in sorted(cuts):
+        c0 = max(0.0, float(c0))
+        c1 = min(float(duration), float(c1))
+        if c1 <= c0:
+            continue
+        if c0 - t > 0.04:
+            segs.append((round(t, 3), round(c0, 3)))
+        t = max(t, c1)
+    if duration - t > 0.04:
+        segs.append((round(t, 3), round(duration, 3)))
+    return segs
