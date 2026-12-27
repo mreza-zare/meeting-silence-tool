@@ -831,15 +831,15 @@ class MainWindow(QMainWindow):
         args = [
             "-u", str(SCRIPT), "scan",
             "--min-silence", f"{minutes}m",
-            "--workers", "4",
             "--paths-file", paths_file,
         ]
         self.out_buf = ""
         self.cancelling = False
         self.log.clear()
         self._append_log(
-            f"$ python silence_tool.py scan --min-silence {minutes}m --workers 4 "
-            f"--paths-file <{len(selected)} of {total_files} selected files>")
+            f"$ python silence_tool.py scan --min-silence {minutes}m "
+            f"--paths-file <{len(selected)} of {total_files} selected files> "
+            "(auto workers / RAM-aware)")
         self._append_log("")
 
         self.proc = QProcess(self)
@@ -890,14 +890,16 @@ class MainWindow(QMainWindow):
         if m:
             self.status_label.setText(f"{int(m.group(1))} فایل رسانه‌ای پیدا شد؛ در حال آماده‌سازی…")
             return
-        m = re.match(r"^Already analyzed: (\d+) \| To analyze: (\d+)", line)
+        m = re.match(r"^Already analyzed: (\d+) \| To analyze: (\d+)(?: \| workers: (\d+))?", line)
         if m:
             cached, pending = int(m.group(1)), int(m.group(2))
+            workers = int(m.group(3)) if m.group(3) else 0
             if pending > 0:
                 self.progress.setRange(0, pending)
                 self.progress.setValue(0)
+                w_txt = f" با {workers} پردازش موازی" if workers else ""
                 self.status_label.setText(
-                    f"در حال بررسی {pending} فایل… ({cached} فایل قبلاً تحلیل شده)")
+                    f"در حال بررسی {pending} فایل{w_txt}… ({cached} فایل قبلاً تحلیل شده)")
             else:
                 self.progress.setRange(0, 1)
                 self.progress.setValue(1)

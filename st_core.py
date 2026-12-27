@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -45,7 +46,10 @@ VAD_PAD = 0.15        # small safety pad around speech runs (seconds)
 DEFAULT_MIN_SILENCE = 600.0   # 10 minutes
 DEFAULT_PAD = 0.4             # keep 0.4 s of room tone around speech when cutting
 DEFAULT_THRESHOLD = 0.5
-DEFAULT_WORKERS = 4
+DEFAULT_WORKERS = 0            # 0 = auto: physical cores, capped by free RAM and pending files
+WORKER_MEM_MB = 300            # conservative RAM budget per worker (incl. its ffmpeg child)
+RAM_RESERVE_MIN_MB = 768       # free RAM kept for the OS and foreground apps
+RAM_RESERVE_FRAC = 0.15
 
 _BIN_CACHE: dict[str, str] = {}
 
@@ -72,6 +76,148 @@ def find_bin(name: str) -> str:
     raise RuntimeError(
         f"{name} was not found. Install ffmpeg or set the {name.upper()} environment variable."
     )
+
+
+# ----------------------------------------------------------------------------
+# System resources / worker planning
+# ----------------------------------------------------------------------------
+
+def physical_core_count() -> int:
+    """Best-effort physical CPU core count (falls back to the logical count)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.windll.kernel32
+            length = wintypes.DWORD(0)
+            k32.GetLogicalProcessorInformation(None, ctypes.byref(length))
+            if length.value:
+                buf = (ctypes.c_byte * length.value)()
+                if k32.GetLogicalProcessorInformation(buf, ctypes.byref(length)):
+                    class _SLPI(ctypes.Structure):
+                        _fields_ = [("mask", ctypes.c_size_t),
+                                    ("relationship", ctypes.c_int),
+                                    ("info", ctypes.c_byte * 16)]
+                    size = ctypes.sizeof(_SLPI)
+                    entries = (_SLPI * (length.value // size)).from_buffer(buf)
+                    # RelationProcessorCore == 0; each entry is one physical core.
+                    cores = sum(1 for e in entries if e.relationship == 0)
+                    if cores > 0:
+                        return cores
+        elif Path("/proc/cpuinfo").is_file():
+            pairs = set()
+            phys = core = None
+            for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("physical id"):
+                    phys = line.split(":", 1)[1].strip()
+                elif line.startswith("core id"):
+                    core = line.split(":", 1)[1].strip()
+                    pairs.add((phys, core))
+            if pairs:
+                return len(pairs)
+        elif sys.platform == "darwin":
+            out = subprocess.run(["sysctl", "-n", "hw.physicalcpu"], capture_output=True,
+                                 text=True, timeout=5).stdout.strip()
+            if out.isdigit() and int(out) > 0:
+                return int(out)
+    except Exception:
+        pass
+    return os.cpu_count() or 1
+
+
+def memory_status_mb() -> tuple[float | None, float | None]:
+    """Return (total_mb, available_mb) of physical RAM, or (None, None) if unknown."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            class _MEMSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            ms = _MEMSTATUSEX()
+            ms.dwLength = ctypes.sizeof(ms)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                mb = 1024.0 * 1024.0
+                return ms.ullTotalPhys / mb, ms.ullAvailPhys / mb
+        elif Path("/proc/meminfo").is_file():
+            vals = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                key, _, rest = line.partition(":")
+                parts = rest.split()
+                if parts:
+                    vals[key] = float(parts[0]) / 1024.0
+            total = vals.get("MemTotal")
+            avail = vals.get("MemAvailable", vals.get("MemFree"))
+            if total and avail is not None:
+                return total, avail
+        elif sys.platform == "darwin":
+            try:
+                import psutil  # optional fallback; not required on Windows/Linux
+                vm = psutil.virtual_memory()
+                return vm.total / 2**20, vm.available / 2**20
+            except Exception:
+                return None, None
+    except Exception:
+        pass
+    return None, None
+
+
+def plan_workers(pending_count: int, requested: int = 0) -> dict:
+    """Pick scan worker processes from CPU cores, free RAM and pending files.
+
+    Auto mode (requested <= 0): one worker per physical core (each worker runs a
+    single-threaded VAD session; SMT/logical threads gave no speedup for this
+    workload), capped by a conservative RAM budget that always leaves a reserve
+    for the OS/foreground apps, and by the number of pending files.
+    Manual mode (requested > 0): honour the requested count, capped by pending files.
+    """
+    pending = max(0, int(pending_count))
+    logical = os.cpu_count() or 1
+    physical = max(1, physical_core_count())
+    total_mb, avail_mb = memory_status_mb()
+    info = {
+        "mode": "manual" if requested and int(requested) > 0 else "auto",
+        "workers": 0, "pending": pending,
+        "physical": physical, "logical": logical,
+        "ram_total_mb": total_mb, "ram_avail_mb": avail_mb,
+        "cpu_limit": physical, "mem_limit": None,
+    }
+    if not pending:
+        return info
+    if info["mode"] == "manual":
+        info["workers"] = max(1, min(int(requested), pending))
+        return info
+    workers = min(physical, pending)
+    if total_mb and avail_mb is not None:
+        reserve = max(float(RAM_RESERVE_MIN_MB), float(total_mb) * RAM_RESERVE_FRAC)
+        mem_limit = int(max(0.0, float(avail_mb) - reserve) // WORKER_MEM_MB)
+        info["mem_limit"] = max(1, mem_limit)
+        workers = min(workers, info["mem_limit"])
+    info["workers"] = max(1, workers)
+    return info
+
+
+def lower_process_priority() -> None:
+    """Run background workers at below-normal priority so the desktop stays responsive."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.SetPriorityClass.restype = wintypes.BOOL
+            k32.SetPriorityClass(k32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
+        else:
+            os.nice(5)
+    except Exception:
+        pass
 
 
 def now_iso() -> str:
@@ -553,6 +699,8 @@ _WORKER_CFG: dict = {}
 def _init_worker(cfg: dict) -> None:
     global _WORKER_CFG
     _WORKER_CFG = dict(cfg)
+    # Workers (and the ffmpeg children they spawn) inherit below-normal priority.
+    lower_process_priority()
 
 
 def _worker_analyze(path: str) -> dict:

@@ -47,6 +47,7 @@ from st_core import (
     load_cache_entry,
     natural_key,
     now_iso,
+    plan_workers,
     read_json,
     save_cache_entry,
     write_json,
@@ -107,6 +108,8 @@ def cmd_scan(args) -> int:
 
     threshold = float(args.threshold)
     pending = []
+    pending_sizes = {}
+    pending_bytes = 0
     cached = 0
     total_bytes = 0
     for p in files:
@@ -119,10 +122,24 @@ def cmd_scan(args) -> int:
             cached += 1
         else:
             pending.append(p)
+            pending_sizes[p] = st.st_size
+            pending_bytes += st.st_size
+    # Largest files first: keeps all workers busy and avoids a long tail on big recordings.
+    pending.sort(key=lambda p: pending_sizes.get(p, 0), reverse=True)
 
-    workers = max(1, int(args.workers))
+    plan = plan_workers(len(pending), args.workers)
+    workers = plan["workers"]
+    mode = "manual" if plan["mode"] == "manual" else "auto"
     print(f"Discovered {len(files)} media files ({total_bytes / 1e9:.1f} GB).")
-    print(f"Already analyzed: {cached} | To analyze: {len(pending)} | workers: {workers}")
+    print(f"Already analyzed: {cached} | To analyze: {len(pending)} | workers: {workers} ({mode})")
+    if pending:
+        bits = [f"{plan['physical']} physical cores ({plan['logical']} logical)"]
+        if plan["ram_total_mb"]:
+            bits.append(f"RAM {plan['ram_avail_mb'] / 1024:.1f} GB free of {plan['ram_total_mb'] / 1024:.1f} GB")
+            if mode == "auto" and plan["mem_limit"] is not None and plan["mem_limit"] < plan["cpu_limit"]:
+                bits.append(f"free RAM caps workers at {plan['mem_limit']}")
+        bits.append("VAD on CPU, 1 thread per worker, below-normal priority")
+        print("Resources: " + " | ".join(bits))
     print(f"Report params: min silence = {args.min_silence:g}s, pad = {args.pad:g}s, VAD threshold = {threshold:g}")
     sys.stdout.flush()
 
@@ -132,6 +149,7 @@ def cmd_scan(args) -> int:
         cfg = {"threshold": threshold}
         total_pending = len(pending)
         done = 0
+        done_bytes = 0
         ok = 0
         fail = 0
         interrupted = False
@@ -146,13 +164,14 @@ def cmd_scan(args) -> int:
                     res = {"ok": False, "path": p, "elapsed": 0,
                            "error": f"worker crashed: {type(exc).__name__}: {exc}"}
                 done += 1
+                done_bytes += pending_sizes.get(p, 0)
                 if res.get("ok"):
                     ok += 1
                     save_cache_entry(res)
                     errors.pop(os.path.abspath(p), None)
                     gaps = [g for g in res.get("gaps", []) if (float(g[1]) - float(g[0])) >= args.min_silence - 1e-6]
                     gaps_s = sum(float(g[1]) - float(g[0]) for g in gaps)
-                    eta = (time.time() - t0) / max(done, 1) * (total_pending - done)
+                    eta = (time.time() - t0) / max(done_bytes, 1) * max(pending_bytes - done_bytes, 0)
                     print(f"[{done}/{total_pending}] OK {res['elapsed_sec']:.1f}s | dur {fmt_hms(res['duration'])} | "
                           f"gaps>={args.min_silence:g}s: {len(gaps)} ({fmt_hms(gaps_s)}) | ETA {fmt_hms(eta)} | {p}")
                     append_log("scan.log", f"[{done}/{total_pending}] OK {res['elapsed_sec']:.1f}s "
@@ -227,7 +246,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD,
                     help="Silero VAD speech probability threshold (default 0.5)")
     sp.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
-                    help="parallel analysis processes (default 4)")
+                    help="parallel analysis processes; 0 (default) = auto: physical CPU cores, "
+                         "capped by free RAM and number of pending files")
     sp.add_argument("--force", action="store_true", help="ignore cached results and analyze again")
     add_common(sp)
     sp.set_defaults(func=cmd_scan)
