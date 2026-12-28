@@ -8,7 +8,6 @@ the central `reports/report.json` results. Scanning logic stays in the CLI.
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
@@ -21,13 +20,13 @@ APP_DIR = Path(__file__).resolve().parent.parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from st_core import discover, find_bin, fmt_clock, fmt_hms, natural_key  # noqa: E402
+from st_core import DEFAULT_MIN_SILENCE, discover, find_bin, fmt_clock, fmt_hms, natural_key, read_json  # noqa: E402
 from st_i18n import (  # noqa: E402
     DEFAULT_LANG, LANG_LABELS, SUPPORTED_LANGS, fmt_duration_short,
     fmt_gap_label, is_rtl, normalize_lang, peak_level_info, t as tr_text,
 )
 
-from PyQt5.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QUrl  # noqa: E402
+from PyQt5.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QThread, QTimer, QUrl, pyqtSignal  # noqa: E402
 from PyQt5.QtGui import QColor, QDesktopServices, QFont, QIcon  # noqa: E402
 from PyQt5.QtWidgets import (  # noqa: E402
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout,
@@ -52,7 +51,9 @@ QLabel#langLabel { color: rgba(255,255,255,0.92); font-size: 12px; background: t
 QComboBox#langCombo { background: rgba(255,255,255,0.16); color: #ffffff; border: 1px solid rgba(255,255,255,0.35); border-radius: 8px; padding: 4px 10px; min-width: 96px; }
 QComboBox#langCombo:hover { background: rgba(255,255,255,0.24); }
 QComboBox#langCombo::drop-down { border: none; width: 18px; }
-QComboBox#langCombo QAbstractItemView { background: #ffffff; color: #111827; selection-background-color: #ccfbf1; selection-color: #111827; }
+QComboBox#langCombo QAbstractItemView { background-color: #ffffff; color: #111827; border: 1px solid #d1d5db; selection-background-color: #ccfbf1; selection-color: #111827; outline: 0; }
+QComboBox#langCombo QAbstractItemView::item { background-color: #ffffff; color: #111827; padding: 5px 10px; min-height: 24px; }
+QComboBox#langCombo QAbstractItemView::item:selected, QComboBox#langCombo QAbstractItemView::item:hover { background-color: #ccfbf1; color: #111827; }
 QComboBox#langCombo:disabled { color: rgba(255,255,255,0.6); }
 QFrame#card { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 14px; }
 QFrame#stat { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; }
@@ -96,13 +97,6 @@ QSplitter::handle { background: #f3f4f6; height: 8px; }
 """
 
 
-def fmt_minutes_label(seconds, lang: str = DEFAULT_LANG) -> str:
-    try:
-        return fmt_gap_label(float(seconds), lang)
-    except (TypeError, ValueError):
-        return tr_text("dash", lang)
-
-
 def _is_under(path: str, folder: str) -> bool:
     """True if `path` is `folder` or inside it (case-insensitive on Windows)."""
     if not path or not folder:
@@ -128,14 +122,10 @@ def peak_label(peak, lang: str = DEFAULT_LANG) -> str:
     return f"{label}{warn} · {db}"
 
 
-def _read_json(path: Path):
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-
-
 # ---------------------------------------------------------------- playback
+_VLC_CACHE: str | None = None
+
+
 def _candidate_exe(cands, names: tuple[str, ...]) -> str | None:
     for c in cands:
         if not c:
@@ -221,7 +211,10 @@ def _windows_drive_vlc_candidates() -> list[str]:
 
 
 def resolve_vlc() -> str | None:
-    """Locate vlc.exe: env override, PATH, registry, common install dirs, drive roots."""
+    """Locate vlc.exe: env override, PATH, registry, common install dirs, drive roots (cached)."""
+    global _VLC_CACHE
+    if _VLC_CACHE and Path(_VLC_CACHE).is_file():
+        return _VLC_CACHE
     cands = [os.environ.get("VLC_PATH") or os.environ.get("MEETING_SILENCE_VLC") or "",
              shutil.which("vlc") or ""]
     if os.name == "nt":
@@ -233,7 +226,9 @@ def resolve_vlc() -> str | None:
         cands += _windows_drive_vlc_candidates()
     elif sys.platform == "darwin":
         cands.append("/Applications/VLC.app/Contents/MacOS/VLC")
-    return _candidate_exe(cands, ("vlc.exe", "vlc"))
+    found = _candidate_exe(cands, ("vlc.exe", "vlc"))
+    _VLC_CACHE = found
+    return found
 
 
 def resolve_ffplay() -> str | None:
@@ -298,6 +293,23 @@ def launch_player(path: str, start: float) -> tuple[bool, str, bool]:
     return False, "", False
 
 
+class _DiscoverThread(QThread):
+    """Run folder discovery off the UI thread so large or network drives stay responsive."""
+    done = pyqtSignal(int, str, list)
+
+    def __init__(self, token: int, folder: str, parent=None):
+        super().__init__(parent)
+        self.token = token
+        self.folder = folder
+
+    def run(self) -> None:
+        try:
+            files = [str(p) for p in discover([self.folder])] if self.folder and Path(self.folder).is_dir() else []
+        except Exception:
+            files = []
+        self.done.emit(self.token, self.folder, files)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -311,6 +323,8 @@ class MainWindow(QMainWindow):
         self.report: dict | None = None
         self._paths_file: str | None = None
         self._cut_source_path: str | None = None
+        self._discover_token = 0
+        self._discover_threads: list[_DiscoverThread] = []
 
         self.setWindowTitle(self._tr("app_title"))
         if ICON_PATH.is_file():
@@ -415,20 +429,47 @@ class MainWindow(QMainWindow):
         self.log.setPlaceholderText(self._tr("gui_log_placeholder"))
 
         folder = self.path_edit.text().strip()
-        if folder and Path(folder).is_dir():
-            files = self._populate_folder_files(folder)
-            self.status_label.setText(
-                self._tr("gui_folder_found", n=f"{len(files):,}")
-                if files else self._tr("gui_folder_empty_status")
-            )
+        row_count = self.input_table.rowCount()
+        if row_count > 0:
+            # Refresh text/BiDi marks in place so checked input files are never reset.
+            self.input_table.blockSignals(True)
+            for r in range(row_count):
+                chk = self.input_table.item(r, 0)
+                full = str(chk.data(Qt.UserRole) or "") if chk is not None else ""
+                if not full:
+                    continue
+                name_item = self.input_table.item(r, 1)
+                if name_item is not None:
+                    name_item.setText(self._wrap_ltr(os.path.basename(full)))
+                sub_item = self.input_table.item(r, 2)
+                if sub_item is not None:
+                    rel_dir = os.path.dirname(os.path.relpath(full, folder)) if folder else ""
+                    sub_item.setText(self._wrap_ltr(rel_dir) if rel_dir else "—")
+            self.input_table.blockSignals(False)
+            self._update_checked_count()
+            self.status_label.setText(self._tr("gui_folder_found", n=f"{row_count:,}"))
+        elif folder and Path(folder).is_dir():
+            self.input_empty.setText(self._tr("gui_input_no_media"))
+            self.status_label.setText(self._tr("gui_folder_empty_status"))
+            self._update_checked_count()
         else:
             self.input_empty.setText(self._tr("gui_input_empty"))
             self.status_label.setText(self._tr("gui_status_ready"))
             self._update_checked_count()
 
         if self.report is not None:
+            sel_file = str((self._current_gap_file() or {}).get("path", ""))
+            sel_gaps = set(self._selected_gap_rows())
             self._update_summary()
             self._populate_files()
+            if sel_file and self._select_file_by_path(sel_file) and sel_gaps:
+                self.gaps_table.blockSignals(True)
+                for r in range(self.gaps_table.rowCount()):
+                    it = self.gaps_table.item(r, 0)
+                    if it is not None and (it.flags() & Qt.ItemIsUserCheckable) and int(it.data(Qt.UserRole) or (r + 1)) in sel_gaps:
+                        it.setCheckState(Qt.Checked)
+                self.gaps_table.blockSignals(False)
+                self._update_gap_selection()
         else:
             self.meta_label.setText(self._tr("gui_no_report_meta"))
             self._set_empty(self._tr("gui_no_report_empty"))
@@ -461,6 +502,11 @@ class MainWindow(QMainWindow):
         lang_box.setSpacing(6)
         self.lang_label = QLabel(self._tr("gui_lang_label"), objectName="langLabel")
         self.lang_combo = QComboBox(objectName="langCombo")
+        self.lang_combo.view().setStyleSheet(
+            "QListView { background-color: #ffffff; color: #111827; outline: 0; }"
+            "QListView::item { background-color: #ffffff; color: #111827; padding: 5px 10px; }"
+            "QListView::item:selected, QListView::item:hover { background-color: #ccfbf1; color: #111827; }"
+        )
         for code in SUPPORTED_LANGS:
             self.lang_combo.addItem(LANG_LABELS[code], code)
         self.lang_combo.setCurrentIndex(SUPPORTED_LANGS.index(self.lang))
@@ -498,7 +544,7 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.min_silence_label)
         self.spin_min = QSpinBox()
         self.spin_min.setRange(1, 1440)
-        self.spin_min.setValue(10)
+        self.spin_min.setValue(int(DEFAULT_MIN_SILENCE // 60))
         self.spin_min.setSuffix(self._tr("gui_min_suffix"))
         self.spin_min.setToolTip(self._tr("gui_min_tooltip"))
         row2.addWidget(self.spin_min)
@@ -734,10 +780,11 @@ class MainWindow(QMainWindow):
                 self.restoreGeometry(geo)
             except Exception:
                 pass
+        default_min = int(DEFAULT_MIN_SILENCE // 60)
         try:
-            self.spin_min.setValue(int(self.settings.value("min_minutes", 10)))
+            self.spin_min.setValue(int(self.settings.value("min_minutes", default_min)))
         except Exception:
-            self.spin_min.setValue(10)
+            self.spin_min.setValue(default_min)
         folder = self.settings.value("last_folder", "")
         if folder and Path(str(folder)).is_dir():
             self._set_folder(str(folder))
@@ -747,27 +794,40 @@ class MainWindow(QMainWindow):
         self.settings.setValue("min_minutes", self.spin_min.value())
         self.settings.setValue("last_folder", self.path_edit.text().strip())
 
-    def _set_folder(self, folder: str) -> None:
+    def _set_folder(self, folder: str, *, sync: bool = False) -> None:
         folder = os.path.normpath(folder)
         self.path_edit.setText(folder)
         self.path_edit.setCursorPosition(0)
         self.path_edit.setToolTip(folder)
-        files = self._populate_folder_files(folder)
+        self._discover_token += 1
+        token = self._discover_token
+        if self.report is not None:
+            self._update_summary()
+            self._populate_files()
+        if sync:
+            files = [str(p) for p in discover([folder])] if folder and Path(folder).is_dir() else []
+            self._on_discover_done(token, folder, files)
+            return
+        self.status_label.setText(self._tr("status_scanning_search"))
+        th = _DiscoverThread(token, folder, self)
+        self._discover_threads.append(th)
+        th.done.connect(self._on_discover_done)
+        th.finished.connect(lambda t=th: self._discover_threads.remove(t) if t in self._discover_threads else None)
+        th.finished.connect(th.deleteLater)
+        th.start()
+
+    def _on_discover_done(self, token: int, folder: str, files: list) -> None:
+        if token != self._discover_token:
+            return
+        self._apply_folder_files(folder, files)
         if files:
             self.status_label.setText(self._tr("gui_folder_found", n=f"{len(files):,}"))
         else:
             self.status_label.setText(self._tr("gui_folder_empty_status"))
-        if self.report is not None:
-            self._update_summary()
-            self._populate_files()
 
-    def _populate_folder_files(self, folder: str) -> list[str]:
+    def _apply_folder_files(self, folder: str, files: list[str]) -> list[str]:
         self.input_table.blockSignals(True)
         self.input_table.setRowCount(0)
-        try:
-            files = [str(p) for p in discover([folder])] if folder and Path(folder).is_dir() else []
-        except Exception:
-            files = []
         if not files:
             self.input_empty.setText(self._tr("gui_input_no_media"))
             self.input_stack.setCurrentIndex(0)
@@ -857,7 +917,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- report
     def load_report(self, sync_spin: bool = False) -> None:
-        data = _read_json(REPORT_JSON) if REPORT_JSON.is_file() else None
+        data = read_json(REPORT_JSON) if REPORT_JSON.is_file() else None
         self.report = data if isinstance(data, dict) else None
         if self.report is None:
             for val in (self.val_files, self.val_duration, self.val_cut, self.val_ok):
@@ -873,7 +933,7 @@ class MainWindow(QMainWindow):
         params = self.report.get("params") or {}
         if sync_spin:
             try:
-                mins = float(params.get("min_silence", 600)) / 60.0
+                mins = float(params.get("min_silence", DEFAULT_MIN_SILENCE)) / 60.0
                 if abs(mins - round(mins)) < 1e-6 and 1 <= round(mins) <= 1440:
                     self.spin_min.setValue(int(round(mins)))
             except Exception:
@@ -928,7 +988,7 @@ class MainWindow(QMainWindow):
         meta = self._tr(
             "gui_meta_line",
             generated_at=generated_at,
-            min_label=fmt_minutes_label(params.get("min_silence", 600), self.lang),
+            min_label=fmt_gap_label(float(params.get("min_silence", DEFAULT_MIN_SILENCE) or DEFAULT_MIN_SILENCE), self.lang),
         )
         if self._folder_filter_active():
             meta += self._tr("gui_meta_folder")
@@ -950,7 +1010,7 @@ class MainWindow(QMainWindow):
         show_all = self.show_all_cb.isChecked()
         rows = files if show_all else [f for f in files if f.get("status") == "ok"]
         params = self.report.get("params") or {}
-        min_label = fmt_minutes_label(params.get("min_silence", 600), self.lang)
+        min_label = fmt_gap_label(float(params.get("min_silence", DEFAULT_MIN_SILENCE) or DEFAULT_MIN_SILENCE), self.lang)
 
         self.files_table.blockSignals(True)
         self.files_table.setRowCount(0)
@@ -1219,10 +1279,10 @@ class MainWindow(QMainWindow):
 
         params = (self.report or {}).get("params") or {}
         try:
-            min_s = float(params.get("min_silence", 600))
+            min_s = float(params.get("min_silence", DEFAULT_MIN_SILENCE))
             pad = float(params.get("pad", 0.4))
         except (TypeError, ValueError):
-            min_s, pad = 600.0, 0.4
+            min_s, pad = DEFAULT_MIN_SILENCE, 0.4
         cmd_args = [
             "-u", str(SCRIPT), "cut-gaps", path,
             "--gaps", ",".join(str(i) for i in picks),
@@ -1244,22 +1304,9 @@ class MainWindow(QMainWindow):
             f"$ python silence_tool.py cut-gaps \"{name}\" --gaps {','.join(str(i) for i in picks)} "
             f"--min-silence {min_s:g} --pad {pad:g}")
         self._append_log("")
-        self.proc = QProcess(self)
-        self.proc.setWorkingDirectory(str(APP_DIR))
-        self.proc.setProcessChannelMode(QProcess.MergedChannels)
-        env = QProcessEnvironment.systemEnvironment()
-        env.insert("PYTHONIOENCODING", "utf-8")
-        env.insert("PYTHONUTF8", "1")
-        self.proc.setProcessEnvironment(env)
-        self.proc.readyReadStandardOutput.connect(self._on_proc_output)
-        self.proc.finished.connect(self._on_cut_finished)
-        self.proc.errorOccurred.connect(self._on_proc_error)
-        self.proc_mode = "cut"
-        self._cut_source_path = path
-        self._set_running(True)
-        self.progress.setRange(0, 0)
-        self.status_label.setText(self._tr("status_cutting", n=len(picks), name=name))
-        self.proc.start(sys.executable, cmd_args)
+        self._start_cli("cut", cmd_args, self._on_cut_finished,
+                        status=self._tr("status_cutting", n=len(picks), name=name),
+                        cut_source=path)
 
     # ------------------------------------------------------------- scanning
     def _append_log(self, line: str) -> None:
@@ -1324,6 +1371,11 @@ class MainWindow(QMainWindow):
             "(auto workers / RAM-aware)")
         self._append_log("")
 
+        self._start_cli("scan", args, self._on_scan_finished,
+                        status=self._tr("status_scanning_search"))
+
+    def _start_cli(self, mode: str, cmd_args: list[str], on_finished,
+                   *, status: str, cut_source: str | None = None) -> None:
         self.proc = QProcess(self)
         self.proc.setWorkingDirectory(str(APP_DIR))
         self.proc.setProcessChannelMode(QProcess.MergedChannels)
@@ -1332,14 +1384,32 @@ class MainWindow(QMainWindow):
         env.insert("PYTHONUTF8", "1")
         self.proc.setProcessEnvironment(env)
         self.proc.readyReadStandardOutput.connect(self._on_proc_output)
-        self.proc.finished.connect(self._on_scan_finished)
+        self.proc.finished.connect(on_finished)
         self.proc.errorOccurred.connect(self._on_proc_error)
-        self.proc_mode = "scan"
-
+        self.proc_mode = mode
+        self._cut_source_path = cut_source
         self._set_running(True)
         self.progress.setRange(0, 0)
-        self.status_label.setText(self._tr("status_scanning_search"))
-        self.proc.start(sys.executable, args)
+        self.status_label.setText(status)
+        self.proc.start(sys.executable, cmd_args)
+
+    def _kill_proc_tree(self) -> None:
+        if self.proc is None:
+            return
+        pid = int(self.proc.processId())
+        if pid > 0:
+            try:
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                subprocess.Popen(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+                return
+            except Exception:
+                pass
+        try:
+            self.proc.kill()
+        except Exception:
+            pass
 
     def _set_running(self, running: bool) -> None:
         self.running = running
@@ -1424,18 +1494,7 @@ class MainWindow(QMainWindow):
             self.status_label.setText(self._tr("status_stopping_cut"))
         else:
             self.status_label.setText(self._tr("status_stopping_scan"))
-        pid = int(self.proc.processId())
-        if pid > 0:
-            try:
-                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                subprocess.Popen(
-                    ["taskkill", "/PID", str(pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
-            except Exception:
-                try:
-                    self.proc.kill()
-                except Exception:
-                    pass
+        self._kill_proc_tree()
 
     def _rebuild_report_after_cancel(self) -> None:
         """Rebuild reports so files completed since the last periodic rebuild show up."""
@@ -1484,7 +1543,7 @@ class MainWindow(QMainWindow):
                     "status_scan_done",
                     total=int(s.get("total_files", 0)),
                     ok=int(s.get("files_ok", 0)),
-                    min_label=fmt_minutes_label(p.get("min_silence", 600), self.lang),
+                    min_label=fmt_gap_label(float(p.get("min_silence", DEFAULT_MIN_SILENCE) or DEFAULT_MIN_SILENCE), self.lang),
                 )
                 errs = int(s.get("errors", 0) or 0)
                 if errs:
@@ -1624,15 +1683,9 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self.cancelling = True
-            pid = int(self.proc.processId())
-            if pid > 0:
-                try:
-                    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                    subprocess.Popen(
-                        ["taskkill", "/PID", str(pid), "/T", "/F"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
-                except Exception:
-                    pass
+            self._kill_proc_tree()
+        for th in list(self._discover_threads):
+            th.wait(500)
         self._save_settings()
         event.accept()
 

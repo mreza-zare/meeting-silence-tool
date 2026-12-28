@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -43,7 +44,7 @@ DEAD_DB = -65.0       # windows quieter than this cannot contain speech -> skip 
 CLOSE_GAP = 0.45      # merge speech runs separated by less than this (seconds)
 VAD_PAD = 0.15        # small safety pad around speech runs (seconds)
 
-DEFAULT_MIN_SILENCE = 600.0   # 10 minutes
+DEFAULT_MIN_SILENCE = 300.0   # 5 minutes
 DEFAULT_PAD = 0.4             # keep 0.4 s of room tone around speech when cutting
 DEFAULT_THRESHOLD = 0.5
 DEFAULT_WORKERS = 0            # 0 = auto: physical cores, capped by free RAM and pending files
@@ -408,6 +409,14 @@ def probe_media(path: str) -> dict:
         duration = float(fmt.get("duration") or 0)
     except Exception:
         pass
+    fmt_name = str(fmt.get("format_name", "") or "").lower()
+    try:
+        start_time = float(fmt.get("start_time") or 0)
+    except Exception:
+        start_time = 0.0
+    # Matroska/WebM report duration as end PTS including positive start_time.
+    if ("matroska" in fmt_name or "webm" in fmt_name) and start_time > 0.05 and duration > start_time:
+        duration -= start_time
     if duration <= 0:
         for s in (video, audio):
             if s and s.get("duration"):
@@ -509,7 +518,8 @@ def analyze_audio(path: str, threshold: float, dead_db: float, timeline_hint: fl
         ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", path,
         "-vn", "-map", "0:a:0", "-ac", "1", "-ar", str(SR), "-f", "s16le", "-",
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    err_file = tempfile.TemporaryFile()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err_file)
 
     state = np.zeros((2, 1, 128), dtype=np.float32)
     sr_arr = np.array(SR, dtype=np.int64)
@@ -581,7 +591,13 @@ def analyze_audio(path: str, threshold: float, dead_db: float, timeline_hint: fl
         except Exception:
             pass
         rc = proc.wait()
+        err_file.seek(0)
+        err_text = err_file.read().decode("utf-8", "replace").strip()
+        err_file.close()
 
+    if rc != 0:
+        tail = err_text.splitlines()[-1] if err_text else "no stderr"
+        raise RuntimeError(f"ffmpeg audio decode failed (rc={rc}): {tail}")
     if total_samples == 0 or not probs_parts:
         raise RuntimeError(f"ffmpeg produced no audio samples (rc={rc})")
 

@@ -357,7 +357,7 @@ def write_html(items, stats, params, errors, lang: str = DEFAULT_LANG) -> None:
 
 
 def generate_report(min_silence: float, pad: float, max_gap_peak_db=None, vad_threshold: float = 0.5,
-                    discovered_count: int | None = None, lang: str = DEFAULT_LANG) -> dict:
+                    lang: str = DEFAULT_LANG) -> dict:
     lang = normalize_lang(lang)
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)

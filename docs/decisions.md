@@ -15,7 +15,7 @@ Status: current. Audience: maintainers and agents before high-risk changes. Only
 
 - **Status:** Accepted (active).
 - **Context:** Silence must reflect actual absence of speech rather than loudness alone; background noise should not split speech, and striding must not miss words.
-- **Decision:** Local Silero VAD ONNX on 512-sample windows at 16 kHz (full hop, no striding), 64-sample context, default threshold `0.5`. Windows below `-65 dBFS` skip inference and reset model state. Speech runs separated by `< 0.45 s` merge and receive `0.15 s` padding; only gaps `>= 600 s` (configurable) are reported/cut.
+- **Decision:** Local Silero VAD ONNX on 512-sample windows at 16 kHz (full hop, no striding), 64-sample context, default threshold `0.5`. Windows below `-65 dBFS` skip inference and reset model state. Speech runs separated by `< 0.45 s` merge and receive `0.15 s` padding; only gaps `>= 300 s` (configurable; originally 600 s) are reported/cut.
 - **Rationale & evidence:** Striding tests dropped noticeable speech segments, so full hop is mandatory. Skipping digital-silence windows (`< -65 dBFS`) speeds up long silences with zero model cost.
 - **Consequences:** Runs on CPU (no GPU/internet). Changing `threshold` or `DEAD_DB` invalidates caches automatically; changing `SR`, `WIN`, `CLOSE_GAP`, or `VAD_PAD` must bump `CACHE_VERSION`.
 

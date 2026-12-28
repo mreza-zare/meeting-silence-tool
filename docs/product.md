@@ -4,7 +4,7 @@ Status: current. Audience: users and anyone changing tool behavior. This documen
 
 ## Goal and Users
 
-A Windows desktop and CLI tool for recorded Google Meet sessions and common audio/video files (MP4/MKV/MP3/AAC, etc.), supporting **English (`en`, primary and default)**, **Persian (`fa`)**, and **Arabic (`ar`)**. Manually finding and removing very long no-speech stretches (default ≥ 10 minutes) takes hours; this tool automates it reliably, resumable across interruptions, and with minimal resource impact. Everyday users can work entirely through the desktop GUI (`MeetingSilenceTool.exe`) and switch languages live.
+A Windows desktop and CLI tool for recorded Google Meet sessions and common audio/video files (MP4/MKV/MP3/AAC, etc.), supporting **English (`en`, primary and default)**, **Persian (`fa`)**, and **Arabic (`ar`)**. Manually finding and removing very long no-speech stretches (default ≥ 5 minutes) takes hours; this tool automates it reliably, resumable across interruptions, and with minimal resource impact. Everyday users can work entirely through the desktop GUI (`MeetingSilenceTool.exe`) and switch languages live.
 
 ## Capabilities (Current State)
 
@@ -26,7 +26,7 @@ A Windows desktop and CLI tool for recorded Google Meet sessions and common audi
 
 ## Observable Rules
 
-- A no-speech gap is reported/cut when its length is **≥ `--min-silence`** (default: 600 s / 10 min, inclusive). In the GUI, minutes are configured from 1 to 1440.
+- A no-speech gap is reported/cut when its length is **≥ `--min-silence`** (default: 300 s / 5 min, inclusive). In the GUI, minutes are configured from 1 to 1440.
 - The report store is central: every cached file in `reports/cache` appears in reports; the GUI filters to the selected folder by default unless **Selected folder only** is unchecked.
 - Speech boundaries: Silero VAD with default threshold `0.5`; speech runs separated by `< 0.45 s` are merged and padded by `0.15 s`. During cutting, `--pad` (default `0.4 s`) is preserved on each side of speech; gaps touching the start/end of a file cut all the way to `0` / `duration`.
 - A gap is cuttable only if its cuttable length is `>= 0.2 s`. If `--max-gap-peak-db` is set, gaps whose peak level exceeds that threshold are marked protected and never cut (off by default).
@@ -41,7 +41,7 @@ A Windows desktop and CLI tool for recorded Google Meet sessions and common audi
 
 ## Limitations and Open Items
 
-- There is no automated test suite committed in the repository; validation relies on the synthetic and real-file checks summarized in [README](../README.md).
+- A lightweight stdlib smoke suite lives in `tests/test_smoke.py`; broader long-recording and visual checks remain manual (see [README](../README.md)).
 - Scan duration depends on total media length and hardware; large archives can take several hours on CPU.
 - In `smart` mode, output size can stay close to the source size (static silent frames use very little bitrate); duration-based size estimates do not apply.
 - `exact` mode is much slower than `smart` because it re-encodes the kept video.

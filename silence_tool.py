@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 meeting-silence-tool
-Detect long no-speech sections (default: 10 minutes or longer) in Google Meet
+Detect long no-speech sections (default: 5 minutes or longer) in Google Meet
 recordings with Silero VAD, write reports, and cut those sections out later.
 
 Commands:
@@ -13,7 +13,7 @@ Commands:
 
 Examples:
   python silence_tool.py scan
-  python silence_tool.py report --min-silence 10m
+  python silence_tool.py report --min-silence 5m
   python silence_tool.py cut --dry-run
   python silence_tool.py cut --in-place --limit 2
   python silence_tool.py cut-gaps "D:\\Meetings\\clip.mp4" --gaps 1,3
@@ -28,13 +28,11 @@ import time
 from collections import Counter
 
 from st_core import (
-    CACHE_DIR,
     DEFAULT_MIN_SILENCE,
     DEFAULT_PAD,
     DEFAULT_ROOTS,
     DEFAULT_THRESHOLD,
     DEFAULT_WORKERS,
-    LOGS_DIR,
     MODEL_PATH,
     REPORTS_DIR,
     SCAN_ERRORS_FILE,
@@ -47,13 +45,13 @@ from st_core import (
     fmt_hms,
     load_all_cache,
     load_cache_entry,
-    natural_key,
     now_iso,
     plan_workers,
     read_json,
     save_cache_entry,
     write_json,
 )
+from st_i18n import DEFAULT_LANG, SUPPORTED_LANGS
 
 
 def parse_seconds(text) -> float:
@@ -74,12 +72,9 @@ def parse_seconds(text) -> float:
         )
 
 
-from st_i18n import DEFAULT_LANG, SUPPORTED_LANGS
-
-
 def add_common(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--min-silence", type=parse_seconds, default=DEFAULT_MIN_SILENCE,
-                    help="minimum no-speech gap to report/cut, e.g. 600, 10m, 30m (default: 600 = 10 minutes)")
+                    help="minimum no-speech gap to report/cut, e.g. 300, 5m, 30m (default: 300 = 5 minutes)")
     sp.add_argument("--pad", type=parse_seconds, default=DEFAULT_PAD,
                     help="seconds of audio kept around speech at each cut boundary (default: 0.4)")
     sp.add_argument("--max-gap-peak-db", type=float, default=None,
@@ -152,6 +147,7 @@ def cmd_scan(args) -> int:
 
     errors = read_json(SCAN_ERRORS_FILE, {}) or {}
     t0 = time.time()
+    last_report = t0
     if pending:
         cfg = {"threshold": threshold}
         total_pending = len(pending)
@@ -189,11 +185,12 @@ def cmd_scan(args) -> int:
                     errors[ap] = {"error": res.get("error", "unknown error"), "at": now_iso()}
                     print(f"[{done}/{total_pending}] FAIL {res.get('elapsed', 0):.1f}s | {res.get('error')} | {p}")
                     append_log("scan.log", f"[{done}/{total_pending}] FAIL {p}: {res.get('error')}")
-                if done % 5 == 0 or done == total_pending:
+                if done == total_pending or (time.time() - last_report) >= 30.0:
                     write_json(SCAN_ERRORS_FILE, errors)
                     try:
                         from st_report import generate_report
                         generate_report(args.min_silence, args.pad, args.max_gap_peak_db, threshold, lang=args.lang)
+                        last_report = time.time()
                     except Exception as exc:  # noqa: BLE001
                         print(f"[warn] report rebuild failed: {exc}")
                 sys.stdout.flush()
@@ -225,7 +222,8 @@ def cmd_report(args) -> int:
     entries = load_all_cache()
     thr = DEFAULT_THRESHOLD
     if entries:
-        thr = float((entries[0].get("params") or {}).get("threshold", DEFAULT_THRESHOLD))
+        thrs = [float((e.get("params") or {}).get("threshold", DEFAULT_THRESHOLD)) for e in entries]
+        thr = Counter(thrs).most_common(1)[0][0]
     stats = generate_report(args.min_silence, args.pad, args.max_gap_peak_db, vad_threshold=thr, lang=args.lang)
     print(f"Report rebuilt: {REPORTS_DIR / 'report.html'}")
     print(f"Files: {stats['total_files']} | total {stats['total_duration'] / 3600:.1f} h | "

@@ -23,10 +23,10 @@ internal static class Program
             return 1;
         }
 
-        string arguments = "-u \"" + script + "\"";
+        string arguments = "-u " + QuoteArg(script);
         foreach (string arg in args)
         {
-            arguments += " \"" + arg.Replace("\"", "\\\"") + "\"";
+            arguments += " " + QuoteArg(arg);
         }
 
         try
@@ -115,6 +115,40 @@ internal static class Program
             }
         }
         return null;
+    }
+
+    private static string QuoteArg(string arg)
+    {
+        // Escape per Windows CRT rules so trailing backslashes never eat the closing quote.
+        if (string.IsNullOrEmpty(arg))
+        {
+            return "\"\"";
+        }
+        var sb = new System.Text.StringBuilder();
+        sb.Append('"');
+        int backslashes = 0;
+        foreach (char c in arg)
+        {
+            if (c == '\\')
+            {
+                backslashes++;
+            }
+            else if (c == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                sb.Append('\\', backslashes);
+                sb.Append(c);
+                backslashes = 0;
+            }
+        }
+        sb.Append('\\', backslashes * 2);
+        sb.Append('"');
+        return sb.ToString();
     }
 
     private static void ShowError(string message)

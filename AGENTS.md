@@ -17,7 +17,7 @@ If a change has no semantic impact, no doc update is needed; note why in your re
 
 ## Tool-Specific Notes
 - Keep docs lightweight; modules are small and separate per-module docs are unnecessary.
-- Before finishing code changes: `python -m py_compile st_i18n.py st_core.py st_report.py st_cut.py silence_tool.py gui\app.py`, plus a quick check `python silence_tool.py report` and `python silence_tool.py cut --dry-run`.
+- Before finishing code changes: `python -m py_compile st_i18n.py st_core.py st_report.py st_cut.py silence_tool.py gui\app.py tests\test_smoke.py`, `python -m unittest discover -s tests -v`, plus `python silence_tool.py report` and `python silence_tool.py cut --dry-run`.
 - The GUI (`gui/app.py`) is a thin shell over the CLI: do not duplicate scan/cut logic in it, and keep it aligned with `silence_tool.py scan` and `reports/report.json`. For headless logic tests use `QT_QPA_PLATFORM=offscreen` (run scan tests on a temporary copy of the tool so real `reports/` is not polluted).
 - After changing `gui/app.py`, `gui/launcher.cs`, or `app.ico`, rebuild `MeetingSilenceTool.exe` from the repo root: `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /codepage:65001 /win32icon:app.ico /out:MeetingSilenceTool.exe /r:System.Windows.Forms.dll gui\launcher.cs`.
 - In `st_cut.py`, the offsets `ks + 0.001` (segment start) and `ke - 0.020` (segment end) are empirically tested; changing them without testing may add an extra GOP to `smart` output (rationale in `docs/decisions.md`).

@@ -1,13 +1,13 @@
 # Meeting Silence Tool
 
-This tool analyzes recorded meeting audio and video files (such as Google Meet recordings), finds sections with **10 minutes or more of no speech**, records them in an interactive report, and cuts those sections out automatically — or lets you pick and remove only specific gaps from a single video or audio file (such as MP4 or MP3).
+This tool analyzes recorded meeting audio and video files (such as Google Meet recordings), finds sections with **5 minutes or more of no speech**, records them in an interactive report, and cuts those sections out automatically — or lets you pick and remove only specific gaps from a single video or audio file (such as MP4 or MP3).
 
 ## Quick Start (Desktop GUI)
 
 Double-click **`MeetingSilenceTool.exe`** in the project folder. The default language is **English**; use the **Language** dropdown in the header to switch live between **English**, **فارسی (Persian)**, and **العربية (Arabic)**:
 
 1. Click **Choose folder…** and pick your recordings folder (or drag and drop a folder into the window). Scannable audio/video files in that folder (recursively) appear in the **Files to scan** tab with checkboxes (all checked by default). Uncheck any files you want to skip, or use **Select all** / **Select none**.
-2. Set **Minimum silence** (default: 10 minutes).
+2. Set **Minimum silence** (default: 5 minutes).
 3. Click **Start scan**. Only checked files are analyzed. Progress is shown in the same window; if you click **Stop**, completed files remain cached and the next run resumes from there.
 4. In the **Results** tab, files with long silence and their gaps (start, end, length, cut range, peak level) are displayed. Each gap has a **▶ Play** button that opens the file at that exact start time in VLC (with seek bar, time display, and scrubbing; see **Troubleshooting**). All outputs are saved automatically in `reports/`: `report.html`, `silence_summary.csv`, `silence_intervals.csv`, and `report.json`. Use **Full report (HTML)** and **Reports folder** to open them.
 5. **Remove selected gaps from one file (video or audio such as MP4/MP3):** click a file in the Results table to open its gaps below, check only the gaps you want to remove in the **Select** column, click **Remove selected gaps**, and confirm. The original file is kept untouched with a `.old` suffix in the same folder (or `.old2`, `.old3`, … if already taken), the new file keeps the **original name**, and its `title` and `artist` metadata are set to the filename stem. Only checked gaps are removed; other silence gaps stay untouched. Afterwards, the updated file is re-analyzed and the report is rebuilt. Protected or too-short gaps cannot be checked.
@@ -22,7 +22,7 @@ This README is the user and operations guide. The full documentation map is in [
 
 ## Method Summary
 
-- **Speech detection:** Local `Silero VAD` ONNX model (CPU, no internet required). Only no-speech sections of **600 seconds or longer** (default) are reported/cut.
+- **Speech detection:** Local `Silero VAD` ONNX model (CPU, no internet required). Only no-speech sections of **300 seconds or longer** (default) are reported/cut.
 - **Resource management:** Scan worker count is automatic by default: one per **physical** CPU core (not logical/SMT threads), capped by available RAM (with a reserve for the OS and foreground apps) and pending file count. Workers run at `Below Normal` priority to keep the system responsive, larger files start first, and the chosen plan is printed in the `Resources:` line. VAD stays on CPU because the model is small and 32 ms stateful windows are slower on GPU; the GPU is used for `exact` video encoding (`h264_nvenc`).
 - **Video cutting (default `smart` mode):** Lossless stream copy of video and audio without re-encoding; cut boundaries are aligned to video keyframes (typically every 4 seconds in Meet recordings) so a few extra seconds of silence may remain next to speech, but **no speech is ever lost**. This is much faster than re-encoding.
 - **Exact cutting (`exact` mode):** Re-encodes video with `h264_nvenc` on a compatible GPU (or `libx264` if unavailable) for exact cut points; high quality (`CQ/CRF=21`) but much slower than `smart`. If stream copy is unavailable or fails verification, `smart` automatically falls back to `exact` for that file.
@@ -158,7 +158,7 @@ python silence_tool.py cut-gaps "D:\Meetings\Voice 01.mp3" --gaps 2
 
 | Option | Description | Default |
 |---|---|---|
-| `--min-silence 10m` | Minimum no-speech length to report/cut (seconds or `10m`, `30m`, `600`) | `600` s (10 min) |
+| `--min-silence 5m` | Minimum no-speech length to report/cut (seconds or `5m`, `30m`, `300`) | `300` s (5 min) |
 | `--pad 0.4` | Seconds of audio kept around speech | `0.4` |
 | `--max-gap-peak-db -20` | Do not cut gaps whose peak audio exceeds this level (dBFS) | off |
 | `--mode smart` | `smart` (lossless keyframe-aligned copy) or `exact` (re-encode) | `smart` |
@@ -196,6 +196,8 @@ meeting-silence-tool\
 ├─ gui\
 │  ├─ app.py                PyQt5 GUI (scan, results, playback, selective gap removal)
 │  └─ launcher.cs           C# launcher source for MeetingSilenceTool.exe
+├─ tests\
+│  └─ test_smoke.py         Lightweight stdlib unittest smoke tests (temp dirs only)
 ├─ 1_scan_all.bat           Scan given paths or MEETING_SILENCE_ROOTS
 ├─ 2_cut_preview.bat        Cut dry-run preview
 ├─ 3_cut_inplace.bat        In-place cut with confirmation
@@ -207,6 +209,12 @@ meeting-silence-tool\
 ```
 
 Technical details of components, data flow, and error behavior are in [`docs/architecture.md`](docs/architecture.md).
+
+Run the smoke tests from the repo root (uses temporary directories only):
+
+```powershell
+python -m unittest discover -s tests -v
+```
 
 ## Test Results (Historical Evidence)
 

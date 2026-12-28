@@ -17,7 +17,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from st_core import (
-    CACHE_DIR,
     CUT_DONE_DIR,
     LOGS_DIR,
     OUTPUT_DIR,
@@ -25,6 +24,7 @@ from st_core import (
     analyze_file,
     append_log,
     build_plan,
+    cache_key,
     cache_path_for,
     cache_valid,
     ensure_dirs,
@@ -36,15 +36,12 @@ from st_core import (
     natural_key,
     plan_workers,
     probe_media,
-    read_json,
     save_cache_entry,
-    split_root,
-    write_json,
 )
 
 _LOG_LOCK = threading.Lock()
 _ENCODER_LOCK = threading.Lock()
-_ENCODER_CACHE: dict[str, str] = {}
+_NVENC_OK: bool | None = None
 
 
 def append_cut_log(record: dict) -> None:
@@ -148,12 +145,13 @@ def nvenc_available() -> bool:
 
 
 def resolve_encoder(pref: str) -> str:
+    global _NVENC_OK
     if pref == "x264":
         return "x264"
     with _ENCODER_LOCK:
-        if pref not in _ENCODER_CACHE:
-            _ENCODER_CACHE[pref] = "nvenc" if nvenc_available() else "x264"
-        return _ENCODER_CACHE[pref]
+        if _NVENC_OK is None:
+            _NVENC_OK = nvenc_available()
+        return "nvenc" if _NVENC_OK else "x264"
 
 
 def output_spec(entry: dict) -> dict:
@@ -338,6 +336,57 @@ def _drive_of(path) -> str:
     return os.path.splitdrive(os.path.abspath(str(path)))[0].upper()
 
 
+def _finalize_cut_log(
+    *, src: str, target: Path, args, replace_mode: str | None, backup: Path | None,
+    metadata: dict | None, duration: float, expected_keep: float, cut_seconds: float,
+    src_size: int, out_size: int, gaps_cut: int, segments_kept: int,
+    encoder_label: str, quality: int | None, elapsed: float, out_dur: float,
+    smart: bool = False, planned_cut_seconds: float | None = None,
+) -> dict:
+    """Append a cut_log.jsonl record and return the standardized result dict."""
+    mode = "in_place" if args.in_place else "out_dir"
+    if smart:
+        mode += "+smart_copy"
+    if replace_mode == "backup_old":
+        mode += "+backup_old"
+    record = {
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "mode": mode,
+        "source": src,
+        "target": str(target),
+        "duration_before": duration,
+        "duration_after": round(expected_keep, 3),
+        "cut_seconds": round(cut_seconds, 3),
+        "size_before": src_size,
+        "size_after": out_size,
+        "gaps_cut": gaps_cut,
+        "segments_kept": segments_kept,
+        "encoder": encoder_label,
+        "quality": quality,
+        "min_silence": args.min_silence,
+        "pad": args.pad,
+        "elapsed_sec": round(elapsed, 1),
+        "out_duration_probe": round(out_dur, 3),
+    }
+    if smart:
+        record["planned_cut_seconds"] = planned_cut_seconds
+        record["segments_temp"] = "none"
+    if backup is not None:
+        record["backup"] = str(backup)
+    if metadata:
+        record["metadata"] = dict(metadata)
+    append_cut_log(record)
+    result = {
+        "status": "ok", "target": str(target), "out_dur": out_dur, "out_size": out_size,
+        "elapsed": elapsed, "expected_keep": expected_keep,
+    }
+    if smart:
+        result["smart"] = True
+    if backup is not None:
+        result["backup"] = str(backup)
+    return result
+
+
 def cut_one_exact(entry: dict, plan: dict, args, encoder: str, *,
                   target: Path | None = None, replace_mode: str | None = None,
                   metadata: dict | None = None, show_progress: bool = True) -> dict:
@@ -356,12 +405,13 @@ def cut_one_exact(entry: dict, plan: dict, args, encoder: str, *,
         if args.in_place:
             src_ext = os.path.splitext(src)[1].lower()
             target = Path(src).with_suffix(spec["ext"]) if spec["ext"] != src_ext else Path(src)
-            if target != Path(src) and target.exists():
-                return {"status": "fail", "error": f"target already exists: {target}"}
         else:
             target = mirrored_target(src, str(args.out_dir), spec["ext"])
-            if target.exists() and not args.overwrite:
-                return {"status": "skip_existing", "target": str(target)}
+    if args.in_place:
+        if replace_mode is None and target != Path(src) and target.exists():
+            return {"status": "fail", "error": f"target already exists: {target}"}
+    elif target.exists() and not args.overwrite:
+        return {"status": "skip_existing", "target": str(target)}
 
     free = _free_bytes(target.parent)
     if free < est_out * 1.15 + 200 * 1024 * 1024:
@@ -371,8 +421,9 @@ def cut_one_exact(entry: dict, plan: dict, args, encoder: str, *,
         )}
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.parent / f".{target.stem}.cutting{spec['ext']}"
-    filter_tmp = target.parent / f".{target.stem}.filter.txt"
+    tag = cache_key(src)[:8]
+    tmp = target.parent / f".{target.stem}.{tag}.cutting{spec['ext']}"
+    filter_tmp = target.parent / f".{target.stem}.{tag}.filter.txt"
     started = time.time()
     use_seek = _should_seek_inputs(duration, segs)
     try:
@@ -418,39 +469,14 @@ def cut_one_exact(entry: dict, plan: dict, args, encoder: str, *,
             return {"status": "fail", "error": install_err}
         if args.in_place:
             _retire_cache(src)
-        elapsed = time.time() - started
-        record = {
-            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "mode": ("in_place" if args.in_place else "out_dir")
-                    + ("+backup_old" if replace_mode == "backup_old" else ""),
-            "source": src,
-            "target": str(target),
-            "duration_before": duration,
-            "duration_after": round(expected_keep, 3),
-            "cut_seconds": plan["cut_seconds"],
-            "size_before": src_size,
-            "size_after": out_size,
-            "gaps_cut": len(plan["cuts"]),
-            "segments_kept": len(segs),
-            "encoder": encoder if spec["kind"] == "video" else "audio",
-            "quality": args.quality,
-            "min_silence": args.min_silence,
-            "pad": args.pad,
-            "elapsed_sec": round(elapsed, 1),
-            "out_duration_probe": round(out_dur, 3),
-        }
-        if backup is not None:
-            record["backup"] = str(backup)
-        if metadata:
-            record["metadata"] = dict(metadata)
-        append_cut_log(record)
-        result = {
-            "status": "ok", "target": str(target), "out_dur": out_dur, "out_size": out_size,
-            "elapsed": elapsed, "expected_keep": expected_keep,
-        }
-        if backup is not None:
-            result["backup"] = str(backup)
-        return result
+        return _finalize_cut_log(
+            src=src, target=target, args=args, replace_mode=replace_mode, backup=backup,
+            metadata=metadata, duration=duration, expected_keep=expected_keep,
+            cut_seconds=plan["cut_seconds"], src_size=src_size, out_size=out_size,
+            gaps_cut=len(plan["cuts"]), segments_kept=len(segs),
+            encoder_label=encoder if spec["kind"] == "video" else "audio",
+            quality=args.quality, elapsed=time.time() - started, out_dur=out_dur,
+        )
     except Exception as exc:  # noqa: BLE001
         return {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
     finally:
@@ -474,9 +500,23 @@ def _task_target(entry: dict, args) -> tuple[dict, Path]:
 
 
 def get_keyframe_times(path: str) -> list[float]:
-    """Return sorted video keyframe timestamps (seconds) using ffprobe packet flags (no decoding)."""
+    """Return sorted zero-based video keyframe timestamps (seconds) via ffprobe packet flags."""
+    ffprobe = find_bin("ffprobe")
+    start_time = 0.0
+    sr = subprocess.run(
+        [ffprobe, "-v", "error", "-show_entries", "format=start_time",
+         "-of", "default=noprint_wrappers=1:nokey=1", path],
+        capture_output=True, timeout=60,
+    )
+    try:
+        val = sr.stdout.decode("utf-8", "replace").strip()
+        if val and val != "N/A":
+            start_time = max(0.0, float(val))
+    except ValueError:
+        start_time = 0.0
+
     r = subprocess.run(
-        [find_bin("ffprobe"), "-v", "error", "-select_streams", "v:0",
+        [ffprobe, "-v", "error", "-select_streams", "v:0",
          "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", path],
         capture_output=True, timeout=600,
     )
@@ -489,14 +529,12 @@ def get_keyframe_times(path: str) -> list[float]:
         if "K" not in flags:
             continue
         try:
-            times.append(float(t))
+            times.append(max(0.0, float(t) - start_time))
         except ValueError:
             continue
     times.sort()
     out = []
     for t in times:
-        if t < 0:
-            continue
         if not out or t - out[-1] > 1e-3:
             out.append(t)
     return out
@@ -585,17 +623,19 @@ def cut_one_smart(entry: dict, plan: dict, args, spec: dict, target: Path, *,
             f"free {target_free / 1e6:.0f} MB); using re-encode instead"
         )}
     target.parent.mkdir(parents=True, exist_ok=True)
-    list_path = target.parent / f".{target.stem}.concat.txt"
-    tmp_out = target.parent / f".{target.stem}.cutting{spec['ext']}"
+    tag = cache_key(src)[:8]
+    list_path = target.parent / f".{target.stem}.{tag}.concat.txt"
+    tmp_out = target.parent / f".{target.stem}.{tag}.cutting{spec['ext']}"
     print(f"  smart copy: {len(smart)} segment(s), direct concat (no temp segments)")
     started = time.time()
     try:
         list_path.write_text(_concat_inpoint_text(src, smart, duration), encoding="utf-8")
+        # Add `src` as input 1 only to copy container metadata (concat list input 0 has none).
         cmd = [
             find_bin("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostats", "-nostdin", "-y",
-            "-f", "concat", "-safe", "0", "-i", str(list_path),
+            "-f", "concat", "-safe", "0", "-i", str(list_path), "-i", src,
             "-map", "0:v:0?", "-map", "0:a:0?",
-            "-c", "copy", "-map_metadata", "-1", "-map_chapters", "-1",
+            "-c", "copy", "-map_metadata", "1", "-map_chapters", "-1",
         ]
         cmd += _metadata_args(metadata)
         if spec["ext"] in (".mp4", ".m4a", ".mov"):
@@ -616,41 +656,15 @@ def cut_one_smart(entry: dict, plan: dict, args, spec: dict, target: Path, *,
             return {"status": "fail", "error": install_err}
         if args.in_place:
             _retire_cache(src)
-        elapsed = time.time() - started
-        record = {
-            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "mode": ("in_place" if args.in_place else "out_dir") + "+smart_copy"
-                    + ("+backup_old" if replace_mode == "backup_old" else ""),
-            "source": src,
-            "target": str(target),
-            "duration_before": duration,
-            "duration_after": round(smart_total, 3),
-            "cut_seconds": round(duration - smart_total, 3),
-            "planned_cut_seconds": plan["cut_seconds"],
-            "size_before": src_size,
-            "size_after": out_size,
-            "gaps_cut": len(plan["cuts"]),
-            "segments_kept": len(smart),
-            "segments_temp": "none",
-            "encoder": "copy",
-            "quality": None,
-            "min_silence": args.min_silence,
-            "pad": args.pad,
-            "elapsed_sec": round(elapsed, 1),
-            "out_duration_probe": round(out_dur, 3),
-        }
-        if backup is not None:
-            record["backup"] = str(backup)
-        if metadata:
-            record["metadata"] = dict(metadata)
-        append_cut_log(record)
-        result = {
-            "status": "ok", "target": str(target), "out_dur": out_dur, "out_size": out_size,
-            "elapsed": elapsed, "expected_keep": smart_total, "smart": True,
-            "extra_kept": round(smart_total - plan["keep_seconds"], 2),
-        }
-        if backup is not None:
-            result["backup"] = str(backup)
+        result = _finalize_cut_log(
+            src=src, target=target, args=args, replace_mode=replace_mode, backup=backup,
+            metadata=metadata, duration=duration, expected_keep=smart_total,
+            cut_seconds=duration - smart_total, src_size=src_size, out_size=out_size,
+            gaps_cut=len(plan["cuts"]), segments_kept=len(smart),
+            encoder_label="copy", quality=None, elapsed=time.time() - started,
+            out_dur=out_dur, smart=True, planned_cut_seconds=plan["cut_seconds"],
+        )
+        result["extra_kept"] = round(smart_total - plan["keep_seconds"], 2)
         return result
     finally:
         for f in (list_path, tmp_out):
@@ -734,6 +748,7 @@ def run_cut_command(args) -> int:
 
     statuses = Counter()
     all_plans = []
+    mode_pref = getattr(args, "mode", "smart")
     for e in entries:
         plan = build_plan(e, args.min_silence, args.pad, args.max_gap_peak_db)
         statuses[plan["status"]] += 1
@@ -745,25 +760,19 @@ def run_cut_command(args) -> int:
             continue
         expected_keep = sum(b - a for a, b in segs)
         src_size = e["size"]
-        factor = 1.25 if spec["kind"] == "video" else 1.08
-        est_out = int(src_size * (expected_keep / max(float(e["duration"]), 1.0)) * factor)
+        # Smart copy keeps a subset of original packets; static silence is cheap so output ~ source.
+        if spec["kind"] == "video" and mode_pref == "smart":
+            est_out = int(src_size * 1.01)
+            est_kind = "copy<=src"
+        else:
+            factor = 1.25 if spec["kind"] == "video" else 1.08
+            est_out = int(src_size * (expected_keep / max(float(e["duration"]), 1.0)) * factor)
+            est_kind = "reencode"
         all_plans.append({
             "entry": e, "plan": plan, "spec": spec, "target": target,
             "segs": segs, "expected_keep": expected_keep, "est_out": est_out,
-            "src_size": src_size,
+            "est_kind": est_kind, "src_size": src_size,
         })
-
-    mode_pref = getattr(args, "mode", "smart")
-    for p in all_plans:
-        # Smart stream copy of video keeps a subset of the original packets; silent
-        # screen footage is cheap, so the output can be nearly as large as the source.
-        if p["spec"]["kind"] == "video" and mode_pref == "smart":
-            p["est_out"] = int(p["src_size"] * 1.01)
-            p["est_kind"] = "copy<=src"
-        else:
-            factor = 1.25 if p["spec"]["kind"] == "video" else 1.08
-            p["est_out"] = int(p["src_size"] * (p["expected_keep"] / max(float(p["entry"]["duration"]), 1.0)) * factor)
-            p["est_kind"] = "reencode"
 
     if args.limit and args.limit > 0:
         all_plans = all_plans[: args.limit]
@@ -848,8 +857,23 @@ def run_cut_command(args) -> int:
         print("Dry run only: nothing was modified.")
         return 0
 
-    video_plans = [p for p in all_plans if p["spec"]["kind"] == "video"]
-    audio_plans = [p for p in all_plans if p["spec"]["kind"] != "video"]
+    # Guard against two distinct sources mapping to the same target (e.g. .aac and .m4a).
+    seen_targets: dict[str, str] = {}
+    unique_plans: list[dict] = []
+    pre_failures: list[tuple[str, str]] = []
+    for p in all_plans:
+        tk = os.path.normcase(os.path.abspath(str(p["target"])))
+        if tk in seen_targets:
+            msg = f"target path collides with {seen_targets[tk]}: {p['target']}"
+            pre_failures.append((p["entry"]["path"], msg))
+            print(f"  FAILED {p['entry']['path']}: {msg}", flush=True)
+            append_log("cut_run.log", f"FAIL {p['entry']['path']}: {msg}")
+        else:
+            seen_targets[tk] = p["entry"]["path"]
+            unique_plans.append(p)
+
+    video_plans = [p for p in unique_plans if p["spec"]["kind"] == "video"]
+    audio_plans = [p for p in unique_plans if p["spec"]["kind"] != "video"]
     has_video = bool(video_plans)
     mode = getattr(args, "mode", "smart")
     req_workers = int(getattr(args, "workers", 0) or 0)
@@ -865,8 +889,8 @@ def run_cut_command(args) -> int:
 
     ok_count = 0
     skip_existing = 0
-    failures = []
-    done_idx = 0
+    failures = list(pre_failures)
+    done_idx = len(pre_failures)
     total_n = len(all_plans)
     t_all = time.time()
 
