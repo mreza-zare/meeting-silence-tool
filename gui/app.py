@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ APP_DIR = Path(__file__).resolve().parent.parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from st_core import discover, fmt_clock, fmt_hms, natural_key  # noqa: E402
+from st_core import discover, find_bin, fmt_clock, fmt_hms, natural_key  # noqa: E402
 
 from PyQt5.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QUrl  # noqa: E402
 from PyQt5.QtGui import QColor, QDesktopServices, QFont, QIcon  # noqa: E402
@@ -72,6 +73,9 @@ QPushButton#primary:disabled { background: #99c2bd; color: #ffffff; }
 QPushButton#danger { color: #b91c1c; border-color: #fecaca; }
 QPushButton#danger:hover { background: #fef2f2; }
 QPushButton#danger:disabled { color: #d1d5db; border-color: #e5e7eb; background: #f3f4f6; }
+QPushButton#playBtn { padding: 2px 10px; border-radius: 7px; color: #0f766e; background: #f0fdfa; border: 1px solid #99f6e4; font-weight: 700; }
+QPushButton#playBtn:hover { background: #ccfbf1; border-color: #5eead4; }
+QPushButton#playBtn:pressed { background: #99f6e4; }
 QProgressBar { border: none; background: #e5e7eb; border-radius: 6px; min-height: 12px; max-height: 12px; }
 QProgressBar::chunk { background: #0f766e; border-radius: 6px; }
 QTabWidget::pane { border: 1px solid #e5e7eb; border-radius: 12px; background: #ffffff; top: -1px; }
@@ -145,6 +149,95 @@ def _read_json(path: Path):
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------- playback
+def _candidate_exe(cands, names: tuple[str, ...]) -> str | None:
+    for c in cands:
+        if not c:
+            continue
+        p = Path(str(c).strip().strip('"'))
+        if p.is_file():
+            return str(p)
+        if p.is_dir():
+            for n in names:
+                q = p / n
+                if q.is_file():
+                    return str(q)
+    return None
+
+
+def resolve_player() -> tuple[str, str] | None:
+    """Pick a media player that can start at a given time: VLC first, then ffplay.
+
+    Returns (kind, executable), or None when neither is available (the caller
+    then falls back to the system default handler, which cannot seek).
+    Overrides: VLC_PATH (exe or folder) and FFPLAY (exe).
+    """
+    vlc_cands = [os.environ.get("VLC_PATH") or os.environ.get("MEETING_SILENCE_VLC") or "",
+                 shutil.which("vlc") or ""]
+    if os.name == "nt":
+        for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+                     os.environ.get("LOCALAPPDATA")):
+            if base:
+                vlc_cands.append(os.path.join(base, "VideoLAN", "VLC", "vlc.exe"))
+    elif sys.platform == "darwin":
+        vlc_cands.append("/Applications/VLC.app/Contents/MacOS/VLC")
+    vlc = _candidate_exe(vlc_cands, ("vlc.exe", "vlc"))
+    if vlc:
+        return "vlc", vlc
+
+    ffplay_cands = [os.environ.get("FFPLAY") or "", shutil.which("ffplay") or ""]
+    try:
+        ffmpeg = find_bin("ffmpeg")
+        ffplay_cands.append(str(Path(ffmpeg).with_name("ffplay.exe" if os.name == "nt" else "ffplay")))
+    except Exception:
+        pass
+    ffplay = _candidate_exe(ffplay_cands, ("ffplay.exe", "ffplay"))
+    if ffplay:
+        return "ffplay", ffplay
+    return None
+
+
+def build_player_command(player: tuple[str, str] | None, path: str, start: float) -> list[str] | None:
+    """Build the command line that starts `path` exactly at `start` seconds."""
+    if not player:
+        return None
+    kind, exe = player
+    t = max(0.0, float(start))
+    if kind == "vlc":
+        return [exe, f"--start-time={t:.3f}", path]
+    if kind == "ffplay":
+        return [exe, "-hide_banner", "-loglevel", "error", "-autoexit",
+                "-ss", f"{t:.3f}", "-i", path]
+    return None
+
+
+def launch_player(path: str, start: float) -> tuple[bool, str, bool]:
+    """Play `path` from `start` seconds.
+
+    Returns (started, player_label, exact_start). When neither VLC nor ffplay is
+    available, the file is opened with the system default handler (starts at
+    the beginning; exact_start=False).
+    """
+    player = resolve_player()
+    cmd = build_player_command(player, path, start)
+    if cmd:
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, creationflags=flags)
+            return True, ("VLC" if player[0] == "vlc" else "ffplay"), True
+        except OSError:
+            pass
+    try:
+        if os.name == "nt":
+            os.startfile(path)  # type: ignore[attr-defined]
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        return True, "", False
+    except Exception:
+        return False, "", False
 
 
 class MainWindow(QMainWindow):
@@ -395,11 +488,14 @@ class MainWindow(QMainWindow):
         self.details_title = QLabel("بازه‌های سکوت فایل انتخاب‌شده", objectName="sectionTitle")
         dl.addWidget(self.details_title)
         self.gaps_table = self._make_table(
-            ["#", "شروع", "پایان", "مدت سکوت", "بازه حذف", "اوج صدا"])
+            ["#", "شروع", "پایان", "مدت سکوت", "بازه حذف", "اوج صدا", "پخش"])
         gh = self.gaps_table.horizontalHeader()
         for c in (0, 1, 2, 3, 5):
             gh.setSectionResizeMode(c, QHeaderView.ResizeToContents)
         gh.setSectionResizeMode(4, QHeaderView.Stretch)
+        gh.setSectionResizeMode(6, QHeaderView.Fixed)
+        self.gaps_table.setColumnWidth(6, 104)
+        self.gaps_table.verticalHeader().setDefaultSectionSize(32)
         dl.addWidget(self.gaps_table, 1)
         splitter.addWidget(detail)
         splitter.setStretchFactor(0, 2)
@@ -744,13 +840,15 @@ class MainWindow(QMainWindow):
             self.gaps_table.setRowCount(0)
             return
 
-        name = os.path.basename(str(f.get("path", "")))
+        full_path = str(f.get("path", ""))
+        name = os.path.basename(full_path)
         self.details_title.setText(f"بازه‌های سکوت «\u200e{name}\u200e»")
         self.gaps_table.setRowCount(len(notes))
         for j, n in enumerate(notes, 1):
+            start_s = float(n.get("start", 0.0))
             vals = [
                 str(j),
-                fmt_clock(float(n.get("start", 0.0))),
+                fmt_clock(start_s),
                 fmt_clock(float(n.get("end", 0.0))),
                 fmt_hms(float(n.get("length", 0.0))),
                 "",
@@ -779,6 +877,19 @@ class MainWindow(QMainWindow):
                         elif pv <= -55:
                             it.setForeground(QColor("#047857"))
                 self.gaps_table.setItem(j - 1, c, it)
+
+            holder = QWidget()
+            hl = QHBoxLayout(holder)
+            hl.setContentsMargins(4, 2, 4, 2)
+            hl.setSpacing(0)
+            btn = QPushButton("▶ پخش")
+            btn.setObjectName("playBtn")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(f"پخش فایل از شروع این بازه ({fmt_clock(start_s)})")
+            btn.clicked.connect(
+                lambda _checked=False, p=full_path, s=start_s: self.play_gap(p, s))
+            hl.addWidget(btn, 0, Qt.AlignCenter)
+            self.gaps_table.setCellWidget(j - 1, 6, holder)
 
     # ------------------------------------------------------------- scanning
     def _append_log(self, line: str) -> None:
@@ -995,6 +1106,27 @@ class MainWindow(QMainWindow):
             self.proc = None
 
     # ------------------------------------------------------------- actions
+    def play_gap(self, path: str, start: float) -> None:
+        """Open the media file in VLC/ffplay starting at the gap's start time."""
+        if not path or not Path(path).is_file():
+            QMessageBox.warning(
+                self, "فایل پیدا نشد",
+                f"فایل برای پخش پیدا نشد (شاید جابه‌جا یا حذف شده است):\n{path}")
+            return
+        ok, player_name, exact = launch_player(path, start)
+        if not ok:
+            QMessageBox.warning(self, "پخش ناموفق", "اجرای پخش‌کننده ممکن نشد.")
+            return
+        if self.running:
+            return
+        name = os.path.basename(path)
+        if exact:
+            self.status_label.setText(f"پخش «{name}» از {fmt_clock(start)} با {player_name}…")
+        else:
+            self.status_label.setText(
+                f"VLC یا ffplay پیدا نشد؛ «{name}» با پخش‌کننده پیش‌فرض باز شد "
+                f"(شروع دقیق از {fmt_clock(start)} ممکن نیست).")
+
     def open_report(self) -> None:
         if REPORT_HTML.is_file():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(REPORT_HTML)))
