@@ -9,7 +9,7 @@ Commands:
   scan      analyze media files, save cache, build reports
   report    rebuild reports from the existing cache
   cut       remove the long silent sections (in-place or into an output folder)
-  cut-gaps  remove chosen gaps from one file, keep the old one as .old, set title/artist
+  cut-gaps  remove chosen gaps from one file, keep the old one as "<name> - old.<ext>", set title
 
 Examples:
   python silence_tool.py scan
@@ -287,7 +287,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     gp = sub.add_parser(
         "cut-gaps",
-        help="remove chosen gaps from one scanned file; keep the old file as .old and set title/artist")
+        help="remove chosen gaps from one scanned file; keep the old file as '<name> - old.<ext>' and set title (preserve artist/other tags)")
     gp.add_argument("path", help="media file to edit (must already be scanned)")
     gp.add_argument("--gaps", required=True,
                     help="comma-separated 1-based gap numbers from the report, e.g. 1,3")

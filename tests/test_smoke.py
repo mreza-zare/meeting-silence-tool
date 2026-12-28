@@ -341,6 +341,15 @@ class SmokeTests(unittest.TestCase):
             with mock.patch.object(gui_app, "_windows_registry_vlc_candidates") as reg:
                 self.assertEqual(gui_app.resolve_vlc(), str(fake_vlc))
                 self.assertEqual(reg.call_count, 0)
+            # VLC MP3 launches must pass item-scoped :demux=avformat so Info-header bitrate mismatches seek accurately.
+            self.assertEqual(
+                gui_app.build_player_command(("vlc", str(fake_vlc)), "a.mp3", 12.5),
+                [str(fake_vlc), "--start-time=12.500", "a.mp3", ":demux=avformat"],
+            )
+            self.assertEqual(
+                gui_app.build_player_command(("vlc", str(fake_vlc)), "a.mp4", 12.5),
+                [str(fake_vlc), "--start-time=12.500", "a.mp4"],
+            )
         finally:
             gui_app._VLC_CACHE = orig_vlc
             gui_app.REPORTS_DIR, gui_app.REPORT_JSON, gui_app.REPORT_HTML = orig_gui_rep
@@ -357,6 +366,113 @@ class SmokeTests(unittest.TestCase):
             else:
                 settings.remove("theme")
         _ = app  # keep ref alive during test
+
+    def test_unique_old_path_and_discover_skips_old_backups(self) -> None:
+        d = self.work / "old_test"
+        d.mkdir()
+        mp4 = d / "Session 03.mp4"
+        mp4.write_bytes(b"mp4")
+        aac = d / "talk.aac"
+        aac.write_bytes(b"aac")
+        dotted = d / "meeting.2025.07.03.mp4"
+        dotted.write_bytes(b"dot")
+        fa = d / "جلسه اول.mp4"
+        fa.write_bytes(b"fa")
+
+        self.assertEqual(st_cut.unique_old_path(str(mp4)).name, "Session 03 - old.mp4")
+        self.assertEqual(st_cut.unique_old_path(str(aac)).name, "talk - old.aac")
+        self.assertEqual(st_cut.unique_old_path(str(dotted)).name, "meeting.2025.07.03 - old.mp4")
+        self.assertEqual(st_cut.unique_old_path(str(fa)).name, "جلسه اول - old.mp4")
+
+        b1 = d / "Session 03 - old.mp4"
+        b1.write_bytes(b"b1")
+        self.assertEqual(st_cut.unique_old_path(str(mp4)).name, "Session 03 - old2.mp4")
+        b2 = d / "Session 03 - old2.mp4"
+        b2.write_bytes(b"b2")
+        self.assertEqual(st_cut.unique_old_path(str(mp4)).name, "Session 03 - old3.mp4")
+
+        b10 = d / "Session 03 - OLD10.mp4"
+        b10.write_bytes(b"b10")
+        keep_names = ["My Old Meeting.mp4", "Session 03 - old version.mp4", "Session 03 - old 2.mp4"]
+        for name in keep_names:
+            (d / name).write_bytes(b"keep")
+
+        discovered = {Path(p).name for p in st_core.discover([str(d)])}
+        self.assertEqual(
+            discovered,
+            {"Session 03.mp4", "talk.aac", "meeting.2025.07.03.mp4", "جلسه اول.mp4", *keep_names},
+        )
+        # Explicit single-file path remains allowed even when named like a backup.
+        self.assertEqual([Path(p).name for p in st_core.discover([str(b1)])], [b1.name])
+
+    def test_match_audio_bitrate_k(self) -> None:
+        self.assertEqual(st_cut._match_audio_bitrate_k(0), 160)
+        self.assertEqual(st_cut._match_audio_bitrate_k(64000), 64)
+        self.assertEqual(st_cut._match_audio_bitrate_k(96000), 96)
+        self.assertEqual(st_cut._match_audio_bitrate_k(127900), 128)
+        self.assertEqual(st_cut._match_audio_bitrate_k(128000), 128)
+        self.assertEqual(st_cut._match_audio_bitrate_k(160000), 160)
+        self.assertEqual(st_cut._match_audio_bitrate_k(192000), 192)
+        self.assertEqual(st_cut._match_audio_bitrate_k(320000), 192)
+
+    def test_cut_gaps_keeps_old_extension_and_original_name(self) -> None:
+        if not _has_ffmpeg():
+            self.skipTest("ffmpeg not available")
+        src = self.work / "Session 03.mp3"
+        _run_ff(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=12",
+                 "-metadata", "title=Original Title",
+                 "-metadata", "artist=Speaker A",
+                 "-metadata", "album=Course A",
+                 "-metadata", "contributor=Guest B",
+                 "-c:a", "libmp3lame", "-b:a", "128k", "-id3v2_version", "3", str(src)])
+        orig_bytes = src.read_bytes()
+        st = os.stat(src)
+        info = st_core.probe_media(str(src))
+        st_core.save_cache_entry({
+            "v": st_core.CACHE_VERSION, "ok": True, "key": st_core.cache_key(str(src)),
+            "path": str(src), "size": st.st_size, "mtime": round(st.st_mtime, 3),
+            "params": {"threshold": 0.5, "dead_db": st_core.DEAD_DB},
+            **info, "speech_intervals": [[0.0, 3.0], [9.0, 12.0]],
+            "gaps": [[3.0, 9.0, -70.0, -65.0]], "speech_seconds": 6.0,
+        })
+        rc = st_cut.run_cut_gaps_command(SimpleNamespace(
+            path=str(src), gaps="1", dry_run=False, no_rescan=True,
+            mode="smart", encoder="auto", quality=21,
+            min_silence=5.0, pad=0.4, max_gap_peak_db=None, lang="en",
+        ))
+        self.assertEqual(rc, 0)
+        backup = self.work / "Session 03 - old.mp3"
+        self.assertTrue(backup.is_file())
+        self.assertEqual(backup.read_bytes(), orig_bytes)
+        self.assertTrue(src.is_file())
+        self.assertLess(src.stat().st_size, len(orig_bytes))
+        self.assertLess(st_core.probe_media(str(src))["duration"], 8.0)
+        tags = _read_tags(src)
+        self.assertEqual(tags.get("title"), "Session 03")
+        self.assertEqual(tags.get("artist"), "Speaker A")
+        self.assertEqual(tags.get("album"), "Course A")
+        self.assertEqual(tags.get("contributor"), "Guest B")
+        log_row = json.loads((st_cut.LOGS_DIR / "cut_log.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(log_row["encoder"], "copy")
+        self.assertIn("smart_copy", log_row["mode"])
+
+        # Also verify VBR MP3 smart copy shrinks file cleanly.
+        vbr = self.work / "vbr_clip.mp3"
+        _run_ff(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=12",
+                 "-c:a", "libmp3lame", "-q:a", "4", "-id3v2_version", "3", str(vbr)])
+        vbr_sz = vbr.stat().st_size
+        vbr_entry = {"path": str(vbr), **st_core.probe_media(str(vbr))}
+        vbr_plan = {"status": "ok", "duration": vbr_entry["duration"], "notes": [],
+                    "cuts": [[3.4, 8.6]], "cut_seconds": 5.2, "keep_seconds": 6.8,
+                    "speech_seconds": 6.8, "cut_pct": 43.3, "gaps_count": 1}
+        vbr_args = SimpleNamespace(
+            in_place=False, out_dir=self.work / "vbr_out", overwrite=True, mode="smart",
+            encoder="x264", quality=21, min_silence=5.0, pad=0.4,
+        )
+        vbr_res = st_cut.cut_one(vbr_entry, vbr_plan, vbr_args, None)
+        self.assertEqual(vbr_res["status"], "ok")
+        self.assertTrue(vbr_res.get("smart"))
+        self.assertLess(Path(vbr_res["target"]).stat().st_size, vbr_sz)
 
     def test_mcp_server_tools_and_stdio_handshake(self) -> None:
         import mcp_server

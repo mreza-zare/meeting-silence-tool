@@ -43,8 +43,8 @@ mcp = FastMCP(
         "3. Call list_results and get_file_gaps to inspect 1-based gap indices.\n"
         "4. Always preview first: preview_cut (batch) or cut_gaps(dry_run=True) (single file).\n"
         "5. Execute only when intended: cut_silence(confirm=True) or cut_gaps(dry_run=False).\n"
-        "Single-file cut_gaps keeps the untouched original as <name>.old (.old2, ...) "
-        "and sets title/artist metadata to the filename stem."
+        "Single-file cut_gaps keeps the untouched original as <stem> - old.<ext> ( - old2, ...) "
+        "and sets title metadata to the filename stem while preserving artist/contributors and other tags."
     ),
 )
 
@@ -580,10 +580,11 @@ def cut_gaps(
 ) -> dict[str, Any]:
     """Remove specific 1-based silence gaps from one scanned file (video or audio).
 
-    Defaults to dry_run=True to show the planned duration and .old backup path
+    Defaults to dry_run=True to show the planned duration and " - old" backup path
     without touching the file. Pass dry_run=False to execute: the untouched
-    original is renamed to <name>.old (.old2, ...), the new file keeps the
-    original name with title/artist set to the file stem, and the updated file
+    original is renamed to <stem> - old.<ext> ( - old2, ...), the new file keeps the
+    original name with title set to the file stem (preserving original artist/contributors
+    and other tags), and the updated file
     is re-analyzed unless no_rescan=True.
     """
     if not gaps or any(int(g) < 1 for g in gaps):

@@ -53,12 +53,12 @@ def append_cut_log(record: dict) -> None:
 
 
 def unique_old_path(src: str) -> Path:
-    """Backup path for the untouched original: name.ext.old (name.ext.old2, ... if taken)."""
-    base = str(src) + ".old"
-    cand = Path(base)
+    """Backup path for the untouched original: '<stem> - old.<ext>' (' - old2', ... if taken)."""
+    p = Path(src)
+    cand = p.parent / f"{p.stem} - old{p.suffix}"
     n = 2
     while cand.exists():
-        cand = Path(f"{base}{n}")
+        cand = p.parent / f"{p.stem} - old{n}{p.suffix}"
         n += 1
     return cand
 
@@ -154,13 +154,22 @@ def resolve_encoder(pref: str) -> str:
         return "nvenc" if _NVENC_OK else "x264"
 
 
+def _match_audio_bitrate_k(br: int) -> int:
+    """Pick the nearest standard bitrate without inflating low-bitrate speech files."""
+    if br <= 0:
+        return 160
+    kbps = br / 1000.0
+    tiers = (32, 48, 64, 80, 96, 112, 128, 160, 192)
+    return min(tiers, key=lambda t: abs(t - kbps))
+
+
 def output_spec(entry: dict) -> dict:
     src_ext = os.path.splitext(entry["path"])[1].lower()
     if entry.get("has_video"):
         ext = ".mkv" if src_ext == ".mkv" else ".mp4"
         return {"ext": ext, "kind": "video"}
     br = int(entry.get("audio_bitrate") or 0)
-    abr = 192 if br >= 160000 else 160
+    abr = _match_audio_bitrate_k(br)
     if src_ext == ".mp3":
         return {"ext": ".mp3", "kind": "mp3", "audio_bitrate_k": abr}
     if src_ext in (".aac", ".m4a", ".mp4", ".mov", ".webm", ".mkv"):
@@ -578,42 +587,50 @@ def plan_smart_segments(segs, keyframes, duration):
     return [(round(a, 6), round(b, 6)) for a, b in out]
 
 
-def _concat_inpoint_text(src: str, smart: list[tuple[float, float]], duration: float) -> str:
+def _concat_inpoint_text(src: str, smart: list[tuple[float, float]], duration: float,
+                         *, video_offsets: bool = True) -> str:
     """Build a concat-demuxer list reading kept ranges directly from `src` (no temp segment files)."""
     pp = str(src).replace("\\", "/").replace("'", "'\\''")
     lines = []
     for idx, (ks, ke) in enumerate(smart):
         lines.append(f"file '{pp}'")
-        # Keep the tested +1ms / -20ms offsets so ffmpeg never lands on the previous keyframe.
+        # Keep the tested +1ms / -20ms offsets for video so ffmpeg never lands on the previous keyframe.
         if ks > 0.001:
-            lines.append(f"inpoint {ks + 0.001:.6f}")
+            lines.append(f"inpoint {ks + (0.001 if video_offsets else 0.0):.6f}")
         if not (idx == len(smart) - 1 and ke >= duration - 0.05):
-            lines.append(f"outpoint {max(0.02, ke - 0.020):.6f}")
+            lines.append(f"outpoint {max(0.02, ke - (0.020 if video_offsets else 0.0)):.6f}")
     return "\n".join(lines) + "\n"
 
 
 def cut_one_smart(entry: dict, plan: dict, args, spec: dict, target: Path, *,
                   replace_mode: str | None = None, metadata: dict | None = None) -> dict:
-    """Lossless stream-copy cut aligned to video keyframes via direct concat inpoint/outpoint."""
+    """Lossless stream-copy cut via direct concat inpoint/outpoint (keyframes for video, frames for MP3)."""
     if not args.in_place and target.exists() and not args.overwrite:
         return {"status": "skip_existing", "target": str(target)}
     src = entry["path"]
     if args.in_place and target != Path(src) and target.exists():
         return {"status": "fail", "error": f"target already exists: {target}"}
+    is_video = spec["kind"] == "video"
     duration = float(entry["duration"])
     segs = keep_segments(duration, plan["cuts"])
-    try:
-        keyframes = get_keyframe_times(src)
-    except Exception as exc:  # noqa: BLE001
-        return {"status": "fallback", "error": f"keyframe probe failed: {exc}"}
-    smart = plan_smart_segments(segs, keyframes, duration)
-    if smart is None:
-        return {"status": "fallback", "error": "keyframes too sparse for a smart cut"}
-    smart_total = sum(b - a for a, b in smart)
-    if smart_total >= duration - 0.5 * plan["cut_seconds"]:
-        return {"status": "fallback", "error": "smart cut would keep too much of the silence"}
+    if is_video:
+        try:
+            keyframes = get_keyframe_times(src)
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "fallback", "error": f"keyframe probe failed: {exc}"}
+        smart = plan_smart_segments(segs, keyframes, duration)
+        if smart is None:
+            return {"status": "fallback", "error": "keyframes too sparse for a smart cut"}
+        smart_total = sum(b - a for a, b in smart)
+        if smart_total >= duration - 0.5 * plan["cut_seconds"]:
+            return {"status": "fallback", "error": "smart cut would keep too much of the silence"}
+    else:
+        smart = segs
+        if not smart:
+            return {"status": "fallback", "error": "no segments left for smart copy"}
+        smart_total = sum(b - a for a, b in smart)
     src_size = os.path.getsize(src)
-    # Direct concat demuxer avoids intermediate MKV segments, so only ~1x source
+    # Direct concat demuxer avoids intermediate segment files, so only ~1x source
     # is needed on the target drive for the output copy.
     target_free = _free_bytes(target.parent)
     tmp_need = int(src_size * 1.03) + 250 * 1024 * 1024
@@ -629,12 +646,13 @@ def cut_one_smart(entry: dict, plan: dict, args, spec: dict, target: Path, *,
     print(f"  smart copy: {len(smart)} segment(s), direct concat (no temp segments)")
     started = time.time()
     try:
-        list_path.write_text(_concat_inpoint_text(src, smart, duration), encoding="utf-8")
+        list_path.write_text(_concat_inpoint_text(src, smart, duration, video_offsets=is_video), encoding="utf-8")
         # Add `src` as input 1 only to copy container metadata (concat list input 0 has none).
+        maps = ["-map", "0:v:0?", "-map", "0:a:0?"] if is_video else ["-map", "0:a:0"]
         cmd = [
             find_bin("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostats", "-nostdin", "-y",
             "-f", "concat", "-safe", "0", "-i", str(list_path), "-i", src,
-            "-map", "0:v:0?", "-map", "0:a:0?",
+            *maps,
             "-c", "copy", "-map_metadata", "1", "-map_chapters", "-1",
         ]
         cmd += _metadata_args(metadata)
@@ -642,12 +660,14 @@ def cut_one_smart(entry: dict, plan: dict, args, spec: dict, target: Path, *,
             cmd += ["-movflags", "+faststart"]
         elif spec["ext"] == ".mkv":
             cmd += ["-f", "matroska"]
+        elif spec["ext"] == ".mp3":
+            cmd += ["-id3v2_version", "3"]
         cmd += [str(tmp_out)]
         r = subprocess.run(cmd, capture_output=True, timeout=3600)
         if r.returncode != 0 or not tmp_out.is_file():
             err = r.stderr.decode("utf-8", "replace").strip().splitlines()
             return {"status": "fallback", "error": f"concat failed: {err[-1] if err else 'rc=' + str(r.returncode)}"}
-        ok, msg, out_dur = verify_output(tmp_out, smart_total, True)
+        ok, msg, out_dur = verify_output(tmp_out, smart_total, is_video)
         if not ok:
             return {"status": "fallback", "error": f"verification failed: {msg}"}
         out_size = tmp_out.stat().st_size
@@ -681,7 +701,7 @@ def cut_one(entry: dict, plan: dict, args, encoder: str | None = None, *,
     spec = output_spec(entry)
     if target is None:
         spec, target = _task_target(entry, args)
-    if getattr(args, "mode", "smart") == "smart" and spec["kind"] == "video":
+    if getattr(args, "mode", "smart") == "smart" and spec["kind"] in ("video", "mp3"):
         res = cut_one_smart(entry, plan, args, spec, target,
                             replace_mode=replace_mode, metadata=metadata)
         if res.get("status") != "fallback":
@@ -764,6 +784,9 @@ def run_cut_command(args) -> int:
         if spec["kind"] == "video" and mode_pref == "smart":
             est_out = int(src_size * 1.01)
             est_kind = "copy<=src"
+        elif spec["kind"] == "mp3" and mode_pref == "smart":
+            est_out = int(src_size * (expected_keep / max(float(e["duration"]), 1.0)) * 1.02)
+            est_kind = "copy"
         else:
             factor = 1.25 if spec["kind"] == "video" else 1.08
             est_out = int(src_size * (expected_keep / max(float(e["duration"]), 1.0)) * factor)
@@ -967,9 +990,9 @@ def run_cut_command(args) -> int:
 def run_cut_gaps_command(args) -> int:
     """Remove chosen gaps from one scanned file.
 
-    The untouched original is renamed to <name>.old (.old2, ... if taken), the
-    new file keeps the original name with title/artist metadata set to the file
-    stem, and the new file is re-analyzed so reports show its remaining gaps.
+    The untouched original is renamed to <stem> - old.<ext> ( - old2, ... if taken), the
+    new file keeps the original name with title metadata set to the file
+    stem (original artist/contributors and other tags are preserved), and the new file is re-analyzed so reports show its remaining gaps.
     """
     ensure_dirs()
     src = os.path.abspath(args.path)
@@ -1020,14 +1043,14 @@ def run_cut_gaps_command(args) -> int:
         print(f"ERROR: target already exists: {target}")
         return 2
     stem = Path(src).stem
-    metadata = {"title": stem, "artist": stem}
+    metadata = {"title": stem}
 
     print(f"File: {src}")
     print(f"Selected gaps: {', '.join(str(i) for i in picks)} | cut {fmt_hms(cut_s)} | "
           f"duration {fmt_hms(duration)} -> {fmt_hms(keep_s)}")
     if getattr(args, "dry_run", False):
         print(f"Would keep the old file as: {unique_old_path(src)}")
-        print(f"Would write the new file: {target} (title/artist: {stem})")
+        print(f"Would write the new file: {target} (title: {stem}; original artist/other metadata preserved)")
         print("Dry run only: nothing was modified.")
         return 0
 
@@ -1045,7 +1068,7 @@ def run_cut_gaps_command(args) -> int:
     )
     # Only probe NVENC up front when exact video encoding is explicitly requested.
     encoder = resolve_encoder(args.encoder) if (spec["kind"] == "video" and args.mode == "exact") else None
-    mode_label = args.mode if spec["kind"] == "video" else "exact (audio)"
+    mode_label = args.mode if spec["kind"] in ("video", "mp3") else "exact (audio)"
     print(f"Mode: {mode_label}", flush=True)
     res = cut_one(entry, sel_plan, cut_args, encoder, target=target,
                   replace_mode="backup_old", metadata=metadata)
@@ -1058,7 +1081,7 @@ def run_cut_gaps_command(args) -> int:
     print(f"OK in {res['elapsed']:.1f}s -> {target} ({res['out_size'] / 1e6:.1f} MB, "
           f"{fmt_hms(res['out_dur'])})")
     print(f"Old file kept as: {backup}")
-    print(f"Metadata: title={stem!r}, artist={stem!r}")
+    print(f"Metadata: title={stem!r} (original artist/other metadata preserved)")
     append_log("cut_run.log",
                f"OK {src} -> {target} (selected gaps {picks}, backup {backup})")
 

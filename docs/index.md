@@ -8,7 +8,7 @@ Audience: users, maintainers, and coding agents. This index lists every project 
 | [AGENTS.md](../AGENTS.md) | Pre-work checklist, doc update rules, and minimal-coding guidelines for coding agents | Agents; before any change |
 | [product.md](product.md) | Goal, users, capabilities (including the desktop GUI and languages), core workflows, observable rules, and limits | Users and contributors; when evaluating or changing behavior |
 | [architecture.md](architecture.md) | Components (CLI, i18n, GUI, launcher), responsibilities, data flow, persisted state, dependencies, boundaries, and error behavior | Contributors and agents; before modifying code |
-| [decisions.md](decisions.md) | Durable decisions and rationale (`D1`–`D7`): default `smart` cutting, VAD settings, thin GUI over CLI, scan resource management, selective gap removal with `.old` backup and `title`/`artist` metadata, cut speed optimizations, and lightweight i18n | Maintainers; before high-risk changes |
+| [decisions.md](decisions.md) | Durable decisions and rationale (`D1`–`D7`): default `smart` cutting, VAD settings, thin GUI over CLI, scan resource management, selective gap removal with ` - old` backup and `title` metadata (preserving `artist`/contributors), cut speed optimizations, and lightweight i18n | Maintainers; before high-risk changes |
 
 Notes:
 - `reports/` and `output/` are runtime outputs, not project documentation; they are gitignored and never committed to this public repository.

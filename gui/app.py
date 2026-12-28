@@ -21,6 +21,7 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 from st_core import DEFAULT_MIN_SILENCE, discover, find_bin, fmt_clock, fmt_hms, natural_key, read_json  # noqa: E402
+from st_cut import unique_old_path  # noqa: E402
 from st_i18n import (  # noqa: E402
     DEFAULT_LANG, LANG_LABELS, SUPPORTED_LANGS, fmt_duration_short,
     fmt_gap_label, is_rtl, normalize_lang, peak_level_info, t as tr_text,
@@ -85,6 +86,11 @@ def _build_style(theme: str) -> str:
     return f"""
 QWidget {{ font-family: "Segoe UI", "Tahoma"; font-size: 13px; color: {c['ink']}; }}
 QWidget#root {{ background: {c['bg']}; }}
+QDialog, QMessageBox {{ background: {c['surface']}; color: {c['ink']}; }}
+QMessageBox QLabel {{ color: {c['ink']}; background: transparent; }}
+QToolTip {{ background: {c['hdr_bg']}; color: {c['ink']}; border: 1px solid {c['border']}; padding: 4px 6px; }}
+QMenu {{ background: {c['surface']}; color: {c['ink']}; border: 1px solid {c['border']}; }}
+QMenu::item:selected {{ background: {c['sel_bg']}; color: {c['sel_fg']}; }}
 QFrame#header {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0f766e, stop:1 #115e59); border-radius: 16px; }}
 QLabel#title {{ color: #ffffff; font-size: 22px; font-weight: 800; background: transparent; }}
 QLabel#subtitle {{ color: rgba(255,255,255,0.9); font-size: 12.5px; background: transparent; }}
@@ -323,7 +329,12 @@ def build_player_command(player: tuple[str, str], path: str, start: float) -> li
     kind, exe = player
     t = max(0.0, float(start))
     if kind == "vlc":
-        return [exe, f"--start-time={t:.3f}", path]
+        cmd = [exe, f"--start-time={t:.3f}", path]
+        # VLC's default `es` demuxer seeks by the first MP3 frame's bitrate
+        # (a 64 kbps Info header on a 128 kbps CBR file lands at 0.5x time).
+        if Path(path).suffix.lower() == ".mp3":
+            cmd.append(":demux=avformat")
+        return cmd
     if kind == "ffplay":
         return [exe, "-hide_banner", "-loglevel", "error", "-autoexit",
                 "-ss", f"{t:.3f}", "-i", path]
@@ -435,6 +446,19 @@ class MainWindow(QMainWindow):
         c = THEMES[self.theme]
         app = QApplication.instance()
         if app is not None:
+            app_pal = app.palette()
+            app_pal.setColor(QPalette.Window, QColor(c["surface"]))
+            app_pal.setColor(QPalette.WindowText, QColor(c["ink"]))
+            app_pal.setColor(QPalette.Base, QColor(c["input_bg"]))
+            app_pal.setColor(QPalette.AlternateBase, QColor(c["surface_alt"]))
+            app_pal.setColor(QPalette.Text, QColor(c["ink"]))
+            app_pal.setColor(QPalette.Button, QColor(c["btn_bg"]))
+            app_pal.setColor(QPalette.ButtonText, QColor(c["ink"]))
+            app_pal.setColor(QPalette.ToolTipBase, QColor(c["hdr_bg"]))
+            app_pal.setColor(QPalette.ToolTipText, QColor(c["ink"]))
+            app_pal.setColor(QPalette.Highlight, QColor(c["sel_bg"]))
+            app_pal.setColor(QPalette.HighlightedText, QColor(c["sel_fg"]))
+            app.setPalette(app_pal)
             app.setStyleSheet(_build_style(self.theme))
         if hasattr(self, "theme_btn"):
             key = "gui_theme_light" if self.theme == "dark" else "gui_theme_dark"
@@ -1441,7 +1465,7 @@ class MainWindow(QMainWindow):
             for i in picks)
         name = os.path.basename(path)
         stem = Path(path).stem
-        old_preview = os.path.basename(path + ".old")
+        old_preview = unique_old_path(path).name
         text = self._tr(
             "dlg_confirm_cut_body",
             n=len(picks), dur=fmt_hms(total_cut), name=name,

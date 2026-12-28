@@ -338,6 +338,14 @@ def cache_valid(entry, path: str, st: os.stat_result, threshold: float) -> bool:
 # Media discovery / probing
 # ----------------------------------------------------------------------------
 
+_OLD_BACKUP_RE = re.compile(r" - old(?:[2-9]|[1-9]\d+)?$", re.IGNORECASE)
+
+
+def is_old_backup(path: str) -> bool:
+    """True for untouched cut-gaps backups named '<stem> - old.<ext>' (or ' - old2')."""
+    return bool(_OLD_BACKUP_RE.search(Path(path).stem))
+
+
 def discover(roots: list[str]) -> list[str]:
     found = []
     seen = set()
@@ -359,7 +367,7 @@ def discover(roots: list[str]) -> list[str]:
                 if not d.startswith(".") and d not in ("$RECYCLE.BIN", "System Volume Information")
             ]
             for f in fn:
-                if os.path.splitext(f)[1].lower() in MEDIA_EXTS:
+                if os.path.splitext(f)[1].lower() in MEDIA_EXTS and not is_old_backup(f):
                     full = os.path.join(dp, f)
                     k = os.path.normcase(os.path.abspath(full))
                     if k not in seen:
