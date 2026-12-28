@@ -4,7 +4,7 @@ This tool analyzes recorded meeting audio and video files (such as Google Meet r
 
 ## Quick Start (Desktop GUI)
 
-Double-click **`MeetingSilenceTool.exe`** in the project folder. The default language is **English**; use the **Language** dropdown in the header to switch live between **English**, **فارسی (Persian)**, and **العربية (Arabic)**:
+Double-click **`MeetingSilenceTool.exe`** in the project folder. The default language is **English** and the default theme is **Dark**; use the **Language** dropdown and **☀ Light / ☾ Dark** button in the header to switch live between **English**, **فارسی (Persian)**, **العربية (Arabic)**, and dark/light themes:
 
 1. Click **Choose folder…** and pick your recordings folder (or drag and drop a folder into the window). Scannable audio/video files in that folder (recursively) appear in the **Files to scan** tab with checkboxes (all checked by default). Uncheck any files you want to skip, or use **Select all** / **Select none**.
 2. Set **Minimum silence** (default: 5 minutes).

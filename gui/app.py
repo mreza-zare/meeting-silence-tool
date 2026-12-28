@@ -27,12 +27,12 @@ from st_i18n import (  # noqa: E402
 )
 
 from PyQt5.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QThread, QTimer, QUrl, pyqtSignal  # noqa: E402
-from PyQt5.QtGui import QColor, QDesktopServices, QFont, QIcon  # noqa: E402
+from PyQt5.QtGui import QColor, QDesktopServices, QFont, QIcon, QPalette  # noqa: E402
 from PyQt5.QtWidgets import (  # noqa: E402
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QSpinBox, QSplitter, QStackedWidget, QTableWidget,
-    QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QProgressBar, QPushButton, QSpinBox, QSplitter, QStackedWidget, QStyle,
+    QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 SCRIPT = APP_DIR / "silence_tool.py"
@@ -41,60 +41,125 @@ REPORT_JSON = REPORTS_DIR / "report.json"
 REPORT_HTML = REPORTS_DIR / "report.html"
 ICON_PATH = APP_DIR / "app.ico"
 
-STYLE = r"""
-QWidget { font-family: "Segoe UI", "Tahoma"; font-size: 13px; color: #111827; }
-QWidget#root { background: #f3f4f6; }
-QFrame#header { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0f766e, stop:1 #134e4a); border-radius: 16px; }
-QLabel#title { color: #ffffff; font-size: 22px; font-weight: 800; background: transparent; }
-QLabel#subtitle { color: rgba(255,255,255,0.9); font-size: 12.5px; background: transparent; }
-QLabel#langLabel { color: rgba(255,255,255,0.92); font-size: 12px; background: transparent; }
-QComboBox#langCombo { background: rgba(255,255,255,0.16); color: #ffffff; border: 1px solid rgba(255,255,255,0.35); border-radius: 8px; padding: 4px 10px; min-width: 96px; }
-QComboBox#langCombo:hover { background: rgba(255,255,255,0.24); }
-QComboBox#langCombo::drop-down { border: none; width: 18px; }
-QComboBox#langCombo QAbstractItemView { background-color: #ffffff; color: #111827; border: 1px solid #d1d5db; selection-background-color: #ccfbf1; selection-color: #111827; outline: 0; }
-QComboBox#langCombo QAbstractItemView::item { background-color: #ffffff; color: #111827; padding: 5px 10px; min-height: 24px; }
-QComboBox#langCombo QAbstractItemView::item:selected, QComboBox#langCombo QAbstractItemView::item:hover { background-color: #ccfbf1; color: #111827; }
-QComboBox#langCombo:disabled { color: rgba(255,255,255,0.6); }
-QFrame#card { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 14px; }
-QFrame#stat { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; }
-QLabel#statKey { color: #6b7280; font-size: 12px; }
-QLabel#statVal { color: #0f766e; font-size: 19px; font-weight: 800; }
-QLabel#muted { color: #6b7280; font-size: 12px; }
-QLabel#sectionTitle { font-weight: 700; font-size: 13.5px; color: #111827; }
-QLabel#emptyState { color: #6b7280; font-size: 13.5px; padding: 24px; }
-QLineEdit { background: #ffffff; border: 1px solid #d1d5db; border-radius: 9px; padding: 7px 10px; selection-background-color: #0f766e; }
-QLineEdit:focus { border-color: #0f766e; }
-QLineEdit:disabled { background: #f3f4f6; color: #6b7280; }
-QSpinBox { background: #ffffff; border: 1px solid #d1d5db; border-radius: 9px; padding: 6px 8px; min-width: 92px; }
-QSpinBox:focus { border-color: #0f766e; }
-QPushButton { background: #ffffff; border: 1px solid #d1d5db; border-radius: 9px; padding: 7px 14px; color: #1f2937; }
-QPushButton:hover { background: #f9fafb; border-color: #9ca3af; }
-QPushButton:pressed { background: #f3f4f6; }
-QPushButton:disabled { color: #9ca3af; background: #f3f4f6; border-color: #e5e7eb; }
-QPushButton#primary { background: #0f766e; color: #ffffff; border: none; font-weight: 700; padding: 8px 24px; }
-QPushButton#primary:hover { background: #0d6861; }
-QPushButton#primary:pressed { background: #0b5a54; }
-QPushButton#primary:disabled { background: #99c2bd; color: #ffffff; }
-QPushButton#danger { color: #b91c1c; border-color: #fecaca; }
-QPushButton#danger:hover { background: #fef2f2; }
-QPushButton#danger:disabled { color: #d1d5db; border-color: #e5e7eb; background: #f3f4f6; }
-QPushButton#playBtn { padding: 2px 10px; border-radius: 7px; color: #0f766e; background: #f0fdfa; border: 1px solid #99f6e4; font-weight: 700; }
-QPushButton#playBtn:hover { background: #ccfbf1; border-color: #5eead4; }
-QPushButton#playBtn:pressed { background: #99f6e4; }
-QProgressBar { border: none; background: #e5e7eb; border-radius: 6px; min-height: 12px; max-height: 12px; }
-QProgressBar::chunk { background: #0f766e; border-radius: 6px; }
-QTabWidget::pane { border: 1px solid #e5e7eb; border-radius: 12px; background: #ffffff; top: -1px; }
-QTabBar::tab { padding: 8px 20px; margin-inline-end: 4px; border: 1px solid transparent; border-top-left-radius: 8px; border-top-right-radius: 8px; color: #4b5563; background: transparent; }
-QTabBar::tab:hover { color: #0f766e; }
-QTabBar::tab:selected { background: #ffffff; border-color: #e5e7eb; border-bottom-color: #ffffff; color: #0f766e; font-weight: 700; }
-QTableWidget { border: none; gridline-color: #f1f5f9; alternate-background-color: #f9fafb; selection-background-color: #ccfbf1; selection-color: #111827; outline: 0; }
-QTableWidget::item { padding: 4px 6px; }
-QHeaderView::section { background: #f9fafb; border: none; border-bottom: 1px solid #e5e7eb; padding: 7px 8px; font-weight: 700; color: #4b5563; }
-QPlainTextEdit { border: none; background: #0f172a; color: #e2e8f0; font-family: Consolas, "Courier New", monospace; font-size: 12px; padding: 8px; selection-background-color: #0f766e; }
-QCheckBox { spacing: 6px; }
-QCheckBox::indicator { width: 16px; height: 16px; }
-QSplitter::handle { background: #f3f4f6; height: 8px; }
+DEFAULT_THEME = "dark"
+THEMES: dict[str, dict[str, str]] = {
+    "dark": {
+        "bg": "#0b1220", "surface": "#111827", "surface_alt": "#162032",
+        "input_bg": "#1f2937", "border": "#334155", "border_soft": "#1f2937",
+        "ink": "#e5e7eb", "muted": "#9ca3af", "stat_val": "#2dd4bf",
+        "accent": "#0d9488", "accent_hover": "#14b8a6", "accent_press": "#0f766e",
+        "accent_dis": "#1e3a38", "sel_bg": "#115e59", "sel_fg": "#ffffff",
+        "btn_bg": "#1f2937", "btn_hover": "#334155", "btn_press": "#0f172a",
+        "btn_dis_bg": "#111827", "btn_dis_fg": "#64748b",
+        "danger_fg": "#f87171", "danger_border": "#7f1d1d", "danger_hover": "#450a0a",
+        "play_fg": "#5eead4", "play_bg": "#042f2e", "play_border": "#115e59", "play_hover": "#115e59",
+        "hdr_bg": "#1e293b", "hdr_fg": "#cbd5e1", "log_bg": "#020617", "log_fg": "#e2e8f0",
+        "status_ok": "#4ade80", "status_warn": "#fbbf24", "status_mute": "#9ca3af",
+        "peak_loud": "#f87171", "peak_quiet": "#34d399", "cut_fg": "#2dd4bf",
+        "combo_bg": "#1e293b", "combo_fg": "#f1f5f9", "combo_hover_bg": "#115e59", "combo_hover_fg": "#ffffff",
+    },
+    "light": {
+        "bg": "#f3f4f6", "surface": "#ffffff", "surface_alt": "#f9fafb",
+        "input_bg": "#ffffff", "border": "#d1d5db", "border_soft": "#e5e7eb",
+        "ink": "#111827", "muted": "#6b7280", "stat_val": "#0f766e",
+        "accent": "#0f766e", "accent_hover": "#0d6861", "accent_press": "#0b5a54",
+        "accent_dis": "#99c2bd", "sel_bg": "#ccfbf1", "sel_fg": "#111827",
+        "btn_bg": "#ffffff", "btn_hover": "#f9fafb", "btn_press": "#f3f4f6",
+        "btn_dis_bg": "#f3f4f6", "btn_dis_fg": "#9ca3af",
+        "danger_fg": "#b91c1c", "danger_border": "#fecaca", "danger_hover": "#fef2f2",
+        "play_fg": "#0f766e", "play_bg": "#f0fdfa", "play_border": "#99f6e4", "play_hover": "#ccfbf1",
+        "hdr_bg": "#f9fafb", "hdr_fg": "#4b5563", "log_bg": "#0f172a", "log_fg": "#e2e8f0",
+        "status_ok": "#15803d", "status_warn": "#b45309", "status_mute": "#6b7280",
+        "peak_loud": "#b91c1c", "peak_quiet": "#047857", "cut_fg": "#0f766e",
+        "combo_bg": "#ffffff", "combo_fg": "#111827", "combo_hover_bg": "#ccfbf1", "combo_hover_fg": "#111827",
+    },
+}
+
+
+def _normalize_theme(theme: str | None) -> str:
+    return theme if theme in THEMES else DEFAULT_THEME
+
+
+def _build_style(theme: str) -> str:
+    c = THEMES[_normalize_theme(theme)]
+    return f"""
+QWidget {{ font-family: "Segoe UI", "Tahoma"; font-size: 13px; color: {c['ink']}; }}
+QWidget#root {{ background: {c['bg']}; }}
+QFrame#header {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0f766e, stop:1 #115e59); border-radius: 16px; }}
+QLabel#title {{ color: #ffffff; font-size: 22px; font-weight: 800; background: transparent; }}
+QLabel#subtitle {{ color: rgba(255,255,255,0.9); font-size: 12.5px; background: transparent; }}
+QLabel#langLabel {{ color: rgba(255,255,255,0.92); font-size: 12px; background: transparent; }}
+QComboBox#langCombo {{ background: rgba(255,255,255,0.16); color: #ffffff; border: 1px solid rgba(255,255,255,0.35); border-radius: 8px; padding: 4px 10px; min-width: 96px; }}
+QComboBox#langCombo:hover {{ background: rgba(255,255,255,0.24); }}
+QComboBox#langCombo::drop-down {{ border: none; width: 18px; }}
+QComboBox#langCombo:disabled {{ color: rgba(255,255,255,0.6); }}
+QPushButton#themeBtn {{ background: rgba(255,255,255,0.16); color: #ffffff; border: 1px solid rgba(255,255,255,0.35); border-radius: 8px; padding: 4px 10px; font-size: 12px; }}
+QPushButton#themeBtn:hover {{ background: rgba(255,255,255,0.26); }}
+QFrame#card {{ background: {c['surface']}; border: 1px solid {c['border_soft']}; border-radius: 14px; }}
+QFrame#stat {{ background: {c['surface']}; border: 1px solid {c['border_soft']}; border-radius: 12px; }}
+QLabel#statKey {{ color: {c['muted']}; font-size: 12px; background: transparent; }}
+QLabel#statVal {{ color: {c['stat_val']}; font-size: 19px; font-weight: 800; background: transparent; }}
+QLabel#muted {{ color: {c['muted']}; font-size: 12px; background: transparent; }}
+QLabel#sectionTitle {{ font-weight: 700; font-size: 13.5px; color: {c['ink']}; background: transparent; }}
+QLabel#emptyState {{ color: {c['muted']}; font-size: 13.5px; padding: 24px; background: transparent; }}
+QLineEdit {{ background: {c['input_bg']}; color: {c['ink']}; border: 1px solid {c['border']}; border-radius: 9px; padding: 7px 10px; selection-background-color: {c['accent']}; }}
+QLineEdit:focus {{ border-color: {c['accent_hover']}; }}
+QLineEdit:disabled {{ background: {c['bg']}; color: {c['muted']}; }}
+QSpinBox {{ background: {c['input_bg']}; color: {c['ink']}; border: 1px solid {c['border']}; border-radius: 9px; padding: 6px 8px; min-width: 92px; }}
+QSpinBox:focus {{ border-color: {c['accent_hover']}; }}
+QPushButton {{ background: {c['btn_bg']}; border: 1px solid {c['border']}; border-radius: 9px; padding: 7px 14px; color: {c['ink']}; }}
+QPushButton:hover {{ background: {c['btn_hover']}; }}
+QPushButton:pressed {{ background: {c['btn_press']}; }}
+QPushButton:disabled {{ color: {c['btn_dis_fg']}; background: {c['btn_dis_bg']}; border-color: {c['border_soft']}; }}
+QPushButton#primary {{ background: {c['accent']}; color: #ffffff; border: none; font-weight: 700; padding: 8px 24px; }}
+QPushButton#primary:hover {{ background: {c['accent_hover']}; }}
+QPushButton#primary:pressed {{ background: {c['accent_press']}; }}
+QPushButton#primary:disabled {{ background: {c['accent_dis']}; color: {c['btn_dis_fg']}; }}
+QPushButton#danger {{ color: {c['danger_fg']}; border-color: {c['danger_border']}; }}
+QPushButton#danger:hover {{ background: {c['danger_hover']}; }}
+QPushButton#danger:disabled {{ color: {c['btn_dis_fg']}; border-color: {c['border_soft']}; background: {c['btn_dis_bg']}; }}
+QPushButton#playBtn {{ padding: 2px 10px; border-radius: 7px; color: {c['play_fg']}; background: {c['play_bg']}; border: 1px solid {c['play_border']}; font-weight: 700; }}
+QPushButton#playBtn:hover {{ background: {c['play_hover']}; }}
+QProgressBar {{ border: none; background: {c['border_soft']}; border-radius: 6px; min-height: 12px; max-height: 12px; }}
+QProgressBar::chunk {{ background: {c['accent_hover']}; border-radius: 6px; }}
+QTabWidget::pane {{ border: 1px solid {c['border_soft']}; border-radius: 12px; background: {c['surface']}; top: -1px; }}
+QTabBar::tab {{ padding: 8px 20px; margin-inline-end: 4px; border: 1px solid transparent; border-top-left-radius: 8px; border-top-right-radius: 8px; color: {c['muted']}; background: transparent; }}
+QTabBar::tab:hover {{ color: {c['stat_val']}; }}
+QTabBar::tab:selected {{ background: {c['surface']}; border-color: {c['border_soft']}; border-bottom-color: {c['surface']}; color: {c['stat_val']}; font-weight: 700; }}
+QTableWidget {{ background: {c['surface']}; color: {c['ink']}; border: none; gridline-color: {c['border_soft']}; alternate-background-color: {c['surface_alt']}; selection-background-color: {c['sel_bg']}; selection-color: {c['sel_fg']}; outline: 0; }}
+QTableWidget::item {{ padding: 4px 6px; color: {c['ink']}; }}
+QTableWidget::indicator {{ width: 16px; height: 16px; border: 1px solid {c['border']}; border-radius: 4px; background: {c['input_bg']}; }}
+QTableWidget::indicator:checked {{ background: {c['accent']}; border-color: {c['accent_hover']}; }}
+QHeaderView::section {{ background: {c['hdr_bg']}; border: none; border-bottom: 1px solid {c['border_soft']}; padding: 7px 8px; font-weight: 700; color: {c['hdr_fg']}; }}
+QPlainTextEdit {{ border: none; background: {c['log_bg']}; color: {c['log_fg']}; font-family: Consolas, "Courier New", monospace; font-size: 12px; padding: 8px; selection-background-color: {c['accent']}; }}
+QCheckBox {{ spacing: 6px; color: {c['ink']}; background: transparent; }}
+QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid {c['border']}; border-radius: 4px; background: {c['input_bg']}; }}
+QCheckBox::indicator:checked {{ background: {c['accent']}; border-color: {c['accent_hover']}; }}
+QSplitter::handle {{ background: {c['bg']}; height: 8px; }}
+QScrollBar:vertical {{ background: {c['surface']}; width: 10px; border: none; }}
+QScrollBar::handle:vertical {{ background: {c['border']}; border-radius: 5px; min-height: 24px; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 """
+
+
+class _ComboPopupDelegate(QStyledItemDelegate):
+    """Paint popup items explicitly so QComboBox header stylesheet color never bleeds into options."""
+    def __init__(self, theme_getter, parent=None):
+        super().__init__(parent)
+        self._get_theme = theme_getter
+
+    def paint(self, painter, option, index) -> None:
+        c = THEMES[_normalize_theme(self._get_theme())]
+        selected = bool(option.state & (QStyle.State_Selected | QStyle.State_MouseOver))
+        bg = QColor(c["combo_hover_bg"] if selected else c["combo_bg"])
+        fg = QColor(c["combo_hover_fg"] if selected else c["combo_fg"])
+        painter.save()
+        painter.fillRect(option.rect, bg)
+        painter.setPen(fg)
+        painter.setFont(option.font)
+        text = str(index.data(Qt.DisplayRole) or "")
+        painter.drawText(option.rect.adjusted(10, 0, -10, 0), Qt.AlignVCenter | Qt.AlignLeft, text)
+        painter.restore()
 
 
 def _is_under(path: str, folder: str) -> bool:
@@ -315,6 +380,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = QSettings("MeetingSilenceTool", "MeetingSilenceTool")
         self.lang = normalize_lang(self.settings.value("language", DEFAULT_LANG))
+        self.theme = _normalize_theme(self.settings.value("theme", DEFAULT_THEME))
         self.proc: QProcess | None = None
         self.proc_mode: str | None = None  # "scan" or "cut" while a child process runs
         self.running = False
@@ -341,8 +407,92 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._apply_direction()
+        self._apply_theme()
         self._restore_settings()
         self.load_report(sync_spin=True)
+
+    def _color(self, key: str) -> QColor:
+        return QColor(THEMES[self.theme][key])
+
+    def _toggle_theme(self) -> None:
+        self.theme = "light" if self.theme == "dark" else "dark"
+        self.settings.setValue("theme", self.theme)
+        self._apply_theme()
+
+    def _apply_theme(self) -> None:
+        c = THEMES[self.theme]
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(_build_style(self.theme))
+        if hasattr(self, "theme_btn"):
+            key = "gui_theme_light" if self.theme == "dark" else "gui_theme_dark"
+            self.theme_btn.setText(self._tr(key))
+            self.theme_btn.setToolTip(self._tr("gui_theme_tip"))
+        if hasattr(self, "lang_combo"):
+            view = self.lang_combo.view()
+            pal = view.palette()
+            pal.setColor(QPalette.Base, QColor(c["combo_bg"]))
+            pal.setColor(QPalette.Window, QColor(c["combo_bg"]))
+            pal.setColor(QPalette.Text, QColor(c["combo_fg"]))
+            pal.setColor(QPalette.WindowText, QColor(c["combo_fg"]))
+            pal.setColor(QPalette.Highlight, QColor(c["combo_hover_bg"]))
+            pal.setColor(QPalette.HighlightedText, QColor(c["combo_hover_fg"]))
+            view.setPalette(pal)
+            view.setStyleSheet(
+                f"background-color: {c['combo_bg']}; color: {c['combo_fg']}; "
+                f"border: 1px solid {c['border']}; outline: 0;"
+            )
+            parent = view.parentWidget()
+            if parent is not None and isinstance(parent, QFrame):
+                parent.setStyleSheet(
+                    f"background-color: {c['combo_bg']}; border: 1px solid {c['border']};"
+                )
+            for i in range(self.lang_combo.count()):
+                self.lang_combo.setItemData(i, QColor(c["combo_fg"]), Qt.ForegroundRole)
+                self.lang_combo.setItemData(i, QColor(c["combo_bg"]), Qt.BackgroundRole)
+        self._recolor_tables()
+
+    def _recolor_tables(self) -> None:
+        if not hasattr(self, "input_table"):
+            return
+        for r in range(self.input_table.rowCount()):
+            sub = self.input_table.item(r, 2)
+            if sub is not None:
+                sub.setForeground(self._color("muted"))
+        for r in range(self.files_table.rowCount()):
+            st_it = self.files_table.item(r, 0)
+            f = st_it.data(Qt.UserRole) if st_it is not None else None
+            if st_it is not None and isinstance(f, dict):
+                status = str(f.get("status", ""))
+                if status == "ok":
+                    st_it.setForeground(self._color("status_ok"))
+                elif status == "no_speech":
+                    st_it.setForeground(self._color("status_warn"))
+                else:
+                    st_it.setForeground(self._color("status_mute"))
+            folder_it = self.files_table.item(r, 2)
+            if folder_it is not None:
+                folder_it.setForeground(self._color("muted"))
+            cut_it = self.files_table.item(r, 4)
+            if cut_it is not None and cut_it.text() != "—":
+                cut_it.setForeground(self._color("cut_fg"))
+        cur = self._current_gap_file()
+        notes = list((cur or {}).get("notes") or [])
+        for r in range(self.gaps_table.rowCount()):
+            pk_it = self.gaps_table.item(r, 6)
+            if pk_it is not None and r < len(notes):
+                peak = notes[r].get("peak_db")
+                try:
+                    pv = float(peak) if peak is not None else None
+                except (TypeError, ValueError):
+                    pv = None
+                if pv is not None:
+                    if pv > -35:
+                        pk_it.setForeground(self._color("peak_loud"))
+                    elif pv <= -55:
+                        pk_it.setForeground(self._color("peak_quiet"))
+                    else:
+                        pk_it.setForeground(self._color("ink"))
 
     def _tr(self, key: str, **kwargs) -> str:
         return tr_text(key, self.lang, **kwargs)
@@ -384,6 +534,8 @@ class MainWindow(QMainWindow):
         self.title_label.setText(self._tr("app_title"))
         self.subtitle_label.setText(self._tr("app_subtitle"))
         self.lang_label.setText(self._tr("gui_lang_label"))
+        self.theme_btn.setText(self._tr("gui_theme_light" if self.theme == "dark" else "gui_theme_dark"))
+        self.theme_btn.setToolTip(self._tr("gui_theme_tip"))
         self.folder_label.setText(self._tr("gui_folder_label"))
         self.path_edit.setPlaceholderText(self._tr("gui_folder_placeholder"))
         self.browse_btn.setText(self._tr("gui_browse"))
@@ -502,17 +654,21 @@ class MainWindow(QMainWindow):
         lang_box.setSpacing(6)
         self.lang_label = QLabel(self._tr("gui_lang_label"), objectName="langLabel")
         self.lang_combo = QComboBox(objectName="langCombo")
-        self.lang_combo.view().setStyleSheet(
-            "QListView { background-color: #ffffff; color: #111827; outline: 0; }"
-            "QListView::item { background-color: #ffffff; color: #111827; padding: 5px 10px; }"
-            "QListView::item:selected, QListView::item:hover { background-color: #ccfbf1; color: #111827; }"
-        )
+        self.lang_combo.setItemDelegate(_ComboPopupDelegate(lambda: self.theme, self.lang_combo))
         for code in SUPPORTED_LANGS:
             self.lang_combo.addItem(LANG_LABELS[code], code)
         self.lang_combo.setCurrentIndex(SUPPORTED_LANGS.index(self.lang))
         self.lang_combo.currentIndexChanged.connect(self._on_language_changed)
         lang_box.addWidget(self.lang_label)
         lang_box.addWidget(self.lang_combo)
+        self.theme_btn = QPushButton(
+            self._tr("gui_theme_light" if self.theme == "dark" else "gui_theme_dark"),
+            objectName="themeBtn",
+        )
+        self.theme_btn.setToolTip(self._tr("gui_theme_tip"))
+        self.theme_btn.setCursor(Qt.PointingHandCursor)
+        self.theme_btn.clicked.connect(self._toggle_theme)
+        lang_box.addWidget(self.theme_btn)
         hl.addLayout(lang_box, 0)
         outer.addWidget(header)
 
@@ -854,7 +1010,7 @@ class MainWindow(QMainWindow):
             rel_dir = os.path.dirname(os.path.relpath(full, folder))
             sub_item = QTableWidgetItem(self._wrap_ltr(rel_dir) if rel_dir else "—")
             sub_item.setToolTip(full)
-            sub_item.setForeground(QColor("#4b5563"))
+            sub_item.setForeground(self._color("muted"))
             self.input_table.setItem(r, 2, sub_item)
         self.input_table.blockSignals(False)
         self.input_stack.setCurrentIndex(1)
@@ -1022,11 +1178,11 @@ class MainWindow(QMainWindow):
             status_item = QTableWidgetItem(self._status_text(status))
             status_item.setTextAlignment(Qt.AlignCenter)
             if status == "ok":
-                status_item.setForeground(QColor("#15803d"))
+                status_item.setForeground(self._color("status_ok"))
             elif status == "no_speech":
-                status_item.setForeground(QColor("#b45309"))
+                status_item.setForeground(self._color("status_warn"))
             else:
-                status_item.setForeground(QColor("#6b7280"))
+                status_item.setForeground(self._color("status_mute"))
             font = status_item.font()
             font.setBold(status == "ok")
             status_item.setFont(font)
@@ -1044,7 +1200,7 @@ class MainWindow(QMainWindow):
 
             folder_item = QTableWidgetItem(self._wrap_ltr(str(f.get("root", ""))))
             folder_item.setToolTip(full_path)
-            folder_item.setForeground(QColor("#4b5563"))
+            folder_item.setForeground(self._color("muted"))
             self.files_table.setItem(r, 2, folder_item)
 
             dur_item = QTableWidgetItem(fmt_hms(float(f.get("duration", 0.0))))
@@ -1055,7 +1211,7 @@ class MainWindow(QMainWindow):
             cut_item = QTableWidgetItem(fmt_hms(cut_s) if cut_s > 0 else "—")
             cut_item.setTextAlignment(Qt.AlignCenter)
             if cut_s > 0:
-                cut_item.setForeground(QColor("#0f766e"))
+                cut_item.setForeground(self._color("cut_fg"))
             self.files_table.setItem(r, 4, cut_item)
 
             n_notes = len(f.get("notes") or [])
@@ -1162,9 +1318,9 @@ class MainWindow(QMainWindow):
                         pv = None
                     if pv is not None:
                         if pv > -35:
-                            it.setForeground(QColor("#b91c1c"))
+                            it.setForeground(self._color("peak_loud"))
                         elif pv <= -55:
-                            it.setForeground(QColor("#047857"))
+                            it.setForeground(self._color("peak_quiet"))
                 self.gaps_table.setItem(table_row, c, it)
 
             holder = QWidget()
@@ -1697,14 +1853,14 @@ def main() -> int:
     app.setApplicationName("MeetingSilenceTool")
     app.setOrganizationName("MeetingSilenceTool")
     app.setStyle("Fusion")
-    saved_lang = normalize_lang(
-        QSettings("MeetingSilenceTool", "MeetingSilenceTool").value("language", DEFAULT_LANG)
-    )
+    saved_settings = QSettings("MeetingSilenceTool", "MeetingSilenceTool")
+    saved_lang = normalize_lang(saved_settings.value("language", DEFAULT_LANG))
+    saved_theme = _normalize_theme(saved_settings.value("theme", DEFAULT_THEME))
     app.setLayoutDirection(Qt.RightToLeft if is_rtl(saved_lang) else Qt.LeftToRight)
     if ICON_PATH.is_file():
         app.setWindowIcon(QIcon(str(ICON_PATH)))
     app.setFont(QFont("Segoe UI", 9))
-    app.setStyleSheet(STYLE)
+    app.setStyleSheet(_build_style(saved_theme))
 
     win = MainWindow()
     folder_arg = next((a for a in sys.argv[1:] if not a.startswith("-") and Path(a).is_dir()), None)

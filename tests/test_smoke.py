@@ -283,6 +283,8 @@ class SmokeTests(unittest.TestCase):
         prev_lang = settings.value("language")
         had_min = settings.contains("min_minutes")
         prev_min = settings.value("min_minutes")
+        had_theme = settings.contains("theme")
+        prev_theme = settings.value("theme")
         orig_vlc = gui_app._VLC_CACHE
         orig_gui_rep = (gui_app.REPORTS_DIR, gui_app.REPORT_JSON, gui_app.REPORT_HTML)
         gui_app.REPORTS_DIR = st_report.REPORTS_DIR
@@ -291,13 +293,13 @@ class SmokeTests(unittest.TestCase):
         try:
             settings.remove("language")
             settings.remove("min_minutes")
+            settings.remove("theme")
             gui_app.REPORT_JSON.unlink(missing_ok=True)
             win = gui_app.MainWindow()
             self.assertEqual(st_core.DEFAULT_MIN_SILENCE, 300.0)
             self.assertEqual(win.spin_min.value(), 5)
-            popup_ss = win.lang_combo.view().styleSheet()
-            self.assertIn("#111827", popup_ss)
-            self.assertIn("#ffffff", popup_ss)
+            self.assertEqual(win.theme, "dark")
+            self.assertIsInstance(win.lang_combo.itemDelegate(), gui_app._ComboPopupDelegate)
             st_report.generate_report(300.0, 0.4, lang="en")
             win._set_folder(str(media_dir), sync=True)
             self.assertEqual(win.input_table.rowCount(), 2)
@@ -324,6 +326,12 @@ class SmokeTests(unittest.TestCase):
             self.assertEqual(win.layoutDirection(), Qt.LeftToRight)
             self.assertEqual(win.path_edit.layoutDirection(), Qt.LeftToRight)
             self.assertEqual(win.log.layoutDirection(), Qt.LeftToRight)
+            win._toggle_theme()
+            self.assertEqual(win.theme, "light")
+            self.assertEqual(win.input_table.item(1, 0).checkState(), Qt.Unchecked)
+            self.assertEqual(win.gaps_table.item(0, 0).checkState(), Qt.Checked)
+            win._toggle_theme()
+            self.assertEqual(win.theme, "dark")
             win.close()
 
             # Verify resolve_vlc caches hit
@@ -344,6 +352,10 @@ class SmokeTests(unittest.TestCase):
                 settings.setValue("min_minutes", prev_min)
             else:
                 settings.remove("min_minutes")
+            if had_theme:
+                settings.setValue("theme", prev_theme)
+            else:
+                settings.remove("theme")
         _ = app  # keep ref alive during test
 
 

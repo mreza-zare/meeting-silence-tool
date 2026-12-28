@@ -94,6 +94,9 @@ STRINGS: dict[str, dict[str, str]] = {
 
         # GUI controls
         "gui_lang_label": "Language:",
+        "gui_theme_light": "☀ Light",
+        "gui_theme_dark": "☾ Dark",
+        "gui_theme_tip": "Switch between dark and light theme.",
         "gui_folder_label": "Folder:",
         "gui_folder_placeholder": "Select a folder…",
         "gui_browse": "Choose folder…",
@@ -284,6 +287,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "rep_footer_rebuild": "برای ساخت دوباره با پارامترهای دیگر:",
 
         "gui_lang_label": "زبان:",
+        "gui_theme_light": "☀ روشن",
+        "gui_theme_dark": "☾ تیره",
+        "gui_theme_tip": "تغییر بین حالت تیره و روشن.",
         "gui_folder_label": "پوشه:",
         "gui_folder_placeholder": "پوشه‌ای را انتخاب کنید…",
         "gui_browse": "انتخاب پوشه…",
@@ -473,6 +479,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "rep_footer_rebuild": "لإعادة الإنشاء بإعدادات أخرى:",
 
         "gui_lang_label": "اللغة:",
+        "gui_theme_light": "☀ فاتح",
+        "gui_theme_dark": "☾ داكن",
+        "gui_theme_tip": "التبديل بين الوضع الداكن والفاتح.",
         "gui_folder_label": "المجلد:",
         "gui_folder_placeholder": "اختر مجلدًا…",
         "gui_browse": "اختيار مجلد…",
