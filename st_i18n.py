@@ -154,7 +154,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "gui_details_no_gaps": "This file has no reportable no-speech gaps.",
         "gui_details_file": "Silence gaps in “{name}”",
         "gui_remove_gaps": "Remove selected gaps",
-        "gui_remove_gaps_tip": "Checked gaps are removed from the selected file; the original is kept untouched with “ - old” added to its name (keeping the same format) in the same folder, and the new file keeps the original name with title set to the filename stem (preserving artist/contributors and other tags).",
+        "gui_remove_gaps_tip": "Checked gaps are removed from the selected file; the new file keeps the original name with title set to the filename stem (preserving artist/contributors and other tags). Whether the “ - old” backup is kept or deleted is controlled by the “Keep - old backup” checkbox.",
+        "gui_keep_old": "Keep - old backup",
+        "gui_keep_old_tip": "When checked, the previous version is kept as “<name> - old.<ext>”. Uncheck to delete it automatically right after the new file is verified and installed.",
         "gui_edit_gap": "Edit range",
         "gui_edit_gap_tip": "Manually shorten or lengthen the cut range of the selected gap (or double-click its row).",
         "gui_gap_edited_tag": "(edited)",
@@ -164,7 +166,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "gui_gaps_col_end": "End",
         "gui_gaps_col_len": "Silence",
         "gui_gaps_col_cut": "Cut range",
-        "gui_gaps_col_peak": "Peak level",
+        "gui_gaps_col_peak": "Audio level",
         "gui_gaps_col_play": "Play",
         "gui_gap_tip_cut": "Remove this gap ({dur})",
         "gui_gap_tip_blocked": "This gap cannot be removed",
@@ -201,6 +203,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "dlg_edit_gap_cancel": "Cancel",
         "dlg_confirm_cut_title": "Remove selected gaps",
         "dlg_confirm_cut_body": "{n} selected gap(s) (total {dur}) will be removed from “{name}”.\n\n• The current file will be renamed untouched to “{old_name}” (same format; numbered - old2, … if already taken).\n• The new file keeps the name “{name}” with title set to “{stem}” (original artist/contributors and other tags are preserved).\n• Afterwards, the new file is re-analyzed so remaining gaps stay accurate.\n\nContinue?",
+        "dlg_confirm_cut_body_delete_old": "{n} selected gap(s) (total {dur}) will be removed from “{name}”.\n\n• The new file keeps the name “{name}” with title set to “{stem}” (original artist/contributors and other tags are preserved).\n• The previous version (“{old_name}”) will be deleted automatically only after the new file is verified and installed.\n• Afterwards, the new file is re-analyzed so remaining gaps stay accurate.\n\nContinue?",
         "dlg_bad_folder_title": "Invalid folder",
         "dlg_bad_folder_body": "Please choose a valid folder first.",
         "dlg_no_files_title": "No files",
@@ -220,6 +223,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "what_cut": "Gap removal",
         "what_scan": "Scan",
         "status_cutting": "Removing {n} gap(s) from “{name}”… (original kept with “ - old”)",
+        "status_cutting_delete_old": "Removing {n} gap(s) from “{name}”… (backup deleted after verification)",
         "status_scanning_search": "Searching for media files in the folder…",
         "status_progress": "Scanning files: {i} of {n} done…",
         "status_discovered": "{n} media file(s) found; preparing…",
@@ -237,6 +241,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "status_scan_done_errs": " ({n} file(s) failed; details in HTML report)",
         "status_scan_failed": "Scan failed (exit code {code}). See the “Run log” tab for details.",
         "status_cut_done": "Done: “{name}” was shortened; the previous version was kept with “ - old” in the same format, title was updated, and original artist/other tags were preserved.",
+        "status_cut_done_delete_old": "Done: “{name}” was shortened; the old backup was deleted after verification, title was updated, and original artist/other tags were preserved.",
         "status_cut_done_missing": " (file not shown in the current report; click “Start scan” once more.)",
         "status_cut_cancelled": "Removal stopped. Original is untouched (or renamed with “ - old” if already moved). Re-scan if a new file was written.",
         "status_cut_failed": "Removal failed (exit code {code}). See the “Run log” tab for details.",
@@ -369,7 +374,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "gui_details_no_gaps": "این فایل هیچ بازه بدون گفتارِ قابل‌گزارشی ندارد.",
         "gui_details_file": "بازه‌های سکوت «\u200e{name}\u200e»",
         "gui_remove_gaps": "حذف بازه‌های انتخاب‌شده",
-        "gui_remove_gaps_tip": "بازه‌های تیک‌خورده از فایل انتخاب‌شده حذف می‌شوند؛ فایل فعلی دست‌نخورده با همان فرمت و افزودن « - old» به آخر نامش در همان پوشه نگه داشته می‌شود و فایل جدید با همان نام اصلی و title منطبق با نام فایل (با حفظ artist/contributors و سایر متادیتاها) ساخته می‌شود.",
+        "gui_remove_gaps_tip": "بازه‌های تیک‌خورده از فایل انتخاب‌شده حذف می‌شوند؛ فایل جدید با همان نام اصلی و title منطبق با نام فایل (با حفظ artist/contributors و سایر متادیتاها) ساخته می‌شود. نگه‌داشتن یا حذف نسخه « - old» با تیک «نگه‌داشتن نسخه پشتیبان - old» تنظیم می‌شود.",
+        "gui_keep_old": "نگه‌داشتن نسخه پشتیبان - old",
+        "gui_keep_old_tip": "اگر تیک خورده باشد، نسخه قبلی با نام «<name> - old.<ext>» نگه داشته می‌شود. با برداشتن تیک، فقط پس از تأیید سلامت و جایگزینی فایل جدید، نسخه قبلی به‌طور خودکار حذف می‌شود.",
         "gui_edit_gap": "ویرایش بازه",
         "gui_edit_gap_tip": "بازه حذف سطر انتخاب‌شده را دستی کوتاه‌تر یا طولانی‌تر کنید (یا روی آن دوبار کلیک کنید).",
         "gui_gap_edited_tag": "(ویرایش‌شده)",
@@ -379,7 +386,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "gui_gaps_col_end": "پایان",
         "gui_gaps_col_len": "مدت سکوت",
         "gui_gaps_col_cut": "بازه حذف",
-        "gui_gaps_col_peak": "اوج صدا",
+        "gui_gaps_col_peak": "سطح صدا",
         "gui_gaps_col_play": "پخش",
         "gui_gap_tip_cut": "حذف این بازه ({dur})",
         "gui_gap_tip_blocked": "این بازه قابل حذف نیست",
@@ -415,6 +422,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "dlg_edit_gap_cancel": "انصراف",
         "dlg_confirm_cut_title": "حذف بازه‌های انتخاب‌شده",
         "dlg_confirm_cut_body": "{n} بازه انتخاب‌شده (مجموع {dur}) از فایل «{name}» حذف می‌شود.\n\n• فایل فعلی دست‌نخورده و با همان فرمت به «{old_name}» تغییر نام می‌یابد (اگر از قبل باشد، شماره می‌خورد: - old2 و ...).\n• فایل جدید با همان نام اصلی «{name}» ساخته می‌شود و title آن «{stem}» تنظیم می‌شود (artist/contributors و سایر متادیتاهای اصلی حفظ می‌شوند).\n• بعد از حذف، فایل جدید دوباره بررسی می‌شود تا بازه‌های باقی‌مانده به‌روز شوند.\n\nادامه می‌دهید؟",
+        "dlg_confirm_cut_body_delete_old": "{n} بازه انتخاب‌شده (مجموع {dur}) از فایل «{name}» حذف می‌شود.\n\n• فایل جدید با همان نام اصلی «{name}» ساخته می‌شود و title آن «{stem}» تنظیم می‌شود (artist/contributors و سایر متادیتاهای اصلی حفظ می‌شوند).\n• نسخه قبلی («{old_name}») فقط پس از تأیید سلامت و جایگزینی موفق فایل جدید، به‌طور خودکار حذف می‌شود.\n• بعد از حذف، فایل جدید دوباره بررسی می‌شود تا بازه‌های باقی‌مانده به‌روز شوند.\n\nادامه می‌دهید؟",
         "dlg_bad_folder_title": "پوشه نامعتبر",
         "dlg_bad_folder_body": "ابتدا یک پوشه معتبر انتخاب کنید.",
         "dlg_no_files_title": "فایلی نیست",
@@ -434,6 +442,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "what_cut": "حذف بازه‌ها",
         "what_scan": "بررسی",
         "status_cutting": "در حال حذف {n} بازه از «{name}»… (فایل فعلی با « - old» و همان فرمت نگه داشته می‌شود)",
+        "status_cutting_delete_old": "در حال حذف {n} بازه از «{name}»… (نسخه قبلی پس از تأیید سلامت حذف می‌شود)",
         "status_scanning_search": "در حال جستجوی فایل‌های رسانه‌ای در پوشه…",
         "status_progress": "در حال بررسی فایل‌ها: {i} از {n} انجام شد…",
         "status_discovered": "{n} فایل رسانه‌ای پیدا شد؛ در حال آماده‌سازی…",
@@ -451,6 +460,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "status_scan_done_errs": " ({n} فایل تحلیل نشد؛ جزئیات در گزارش HTML)",
         "status_scan_failed": "بررسی با خطا تمام شد (کد خروج {code}). جزئیات را در تب «گزارش اجرا» ببینید.",
         "status_cut_done": "حذف انجام شد: «{name}» کوتاه شد؛ نسخه قبلی با « - old» و همان فرمت در همان پوشه نگه داشته شد، title تنظیم شد و artist/سایر متادیتاهای اصلی حفظ شدند.",
+        "status_cut_done_delete_old": "حذف انجام شد: «{name}» کوتاه شد؛ نسخه پشتیبان قبلی پس از تأیید سلامت حذف شد، title تنظیم شد و artist/سایر متادیتاهای اصلی حفظ شدند.",
         "status_cut_done_missing": " (فایل در گزارش فعلی نیامد؛ یک بار دیگر «شروع بررسی» را بزنید.)",
         "status_cut_cancelled": "حذف متوقف شد. نسخه اصلی دست‌نخورده است (یا اگر تغییر نام داده بود، با « - old» و همان فرمت در همان پوشه است). اگر فایل جدید ساخته شده، یک بار دیگر «شروع بررسی» را بزنید تا گزارش به‌روز شود.",
         "status_cut_failed": "حذف با خطا تمام شد (کد خروج {code}). جزئیات را در تب «گزارش اجرا» ببینید.",
@@ -583,7 +593,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "gui_details_no_gaps": "لا يحتوي هذا الملف على فترات صمت قابلة للتقرير.",
         "gui_details_file": "فترات الصمت في «\u200e{name}\u200e»",
         "gui_remove_gaps": "حذف الفترات المحددة",
-        "gui_remove_gaps_tip": "تُحذف الفترات المحددة من الملف؛ يُحتفظ بالملف الأصلي كما هو بنفس الصيغة مع إضافة « - old» إلى نهاية اسمه في نفس المجلد ويحمل الملف الجديد نفس الاسم الأصلي مع ضبط title (مع الحفاظ على artist/contributors وباقي البيانات الوصفية).",
+        "gui_remove_gaps_tip": "تُحذف الفترات المحددة من الملف؛ ويحمل الملف الجديد نفس الاسم الأصلي مع ضبط title (مع الحفاظ على artist/contributors وباقي البيانات الوصفية). يتحكم خيار «الاحتفاظ بنسخة - old» في إبقاء النسخة القديمة أو حذفها.",
+        "gui_keep_old": "الاحتفاظ بنسخة - old",
+        "gui_keep_old_tip": "عند التحديد تُحفظ النسخة السابقة باسم «<name> - old.<ext>». أزل التحديد لحذفها تلقائيًا بعد التحقق من الملف الجديد وتثبيته.",
         "gui_edit_gap": "تعديل الفترة",
         "gui_edit_gap_tip": "تقصير أو إطالة نطاق حذف الفترة المحددة يدويًا (أو انقر نقرًا مزدوجًا على الصف).",
         "gui_gap_edited_tag": "(معدّلة)",
@@ -593,7 +605,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "gui_gaps_col_end": "النهاية",
         "gui_gaps_col_len": "مدة الصمت",
         "gui_gaps_col_cut": "نطاق الحذف",
-        "gui_gaps_col_peak": "أعلى صوت",
+        "gui_gaps_col_peak": "مستوى الصوت",
         "gui_gaps_col_play": "تشغيل",
         "gui_gap_tip_cut": "حذف هذه الفترة ({dur})",
         "gui_gap_tip_blocked": "لا يمكن حذف هذه الفترة",
@@ -629,6 +641,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "dlg_edit_gap_cancel": "إلغاء",
         "dlg_confirm_cut_title": "حذف الفترات المحددة",
         "dlg_confirm_cut_body": "سيتم حذف {n} فترة محددة (بإجمالي {dur}) من الملف «{name}».\n\n• سيُعاد تسمية الملف الحالي دون تعديل وبنفس الصيغة إلى «{old_name}» (أو - old2، … إذا كان موجودًا).\n• سيحتفظ الملف الجديد بالاسم الأصلي «{name}» مع ضبط title إلى «{stem}» (مع الحفاظ على artist/contributors وباقي البيانات الوصفية الأصلية).\n• بعد الحذف، يُعاد تحليل الملف الجديد لتحديث الفترات المتبقية.\n\nهل تريد المتابعة؟",
+        "dlg_confirm_cut_body_delete_old": "سيتم حذف {n} فترة محددة (بإجمالي {dur}) من الملف «{name}».\n\n• سيحتفظ الملف الجديد بالاسم الأصلي «{name}» مع ضبط title إلى «{stem}» (مع الحفاظ على artist/contributors وباقي البيانات الوصفية الأصلية).\n• ستُحذف النسخة السابقة («{old_name}») تلقائيًا فقط بعد التحقق من الملف الجديد وتثبيته.\n• بعد الحذف، يُعاد تحليل الملف الجديد لتحديث الفترات المتبقية.\n\nهل تريد المتابعة؟",
         "dlg_bad_folder_title": "مجلد غير صالح",
         "dlg_bad_folder_body": "يرجى اختيار مجلد صالح أولًا.",
         "dlg_no_files_title": "لا توجد ملفات",
@@ -648,6 +661,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "what_cut": "حذف الفترات",
         "what_scan": "الفحص",
         "status_cutting": "جارٍ حذف {n} فترة من «{name}»… (يُحتفظ بالأصل مع « - old» بنفس الصيغة)",
+        "status_cutting_delete_old": "جارٍ حذف {n} فترة من «{name}»… (تُحذف النسخة الاحتياطية بعد التحقق)",
         "status_scanning_search": "جارٍ البحث عن ملفات الوسائط في المجلد…",
         "status_progress": "جارٍ فحص الملفات: اكتمل {i} من {n}…",
         "status_discovered": "تم العثور على {n} ملف وسائط؛ جارٍ التحضير…",
@@ -665,6 +679,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "status_scan_done_errs": " (تعذّر تحليل {n} ملف؛ التفاصيل في تقرير HTML)",
         "status_scan_failed": "انتهى الفحص بخطأ (رمز الخروج {code}). راجع تبويب «سجل التشغيل» للتفاصيل.",
         "status_cut_done": "تم الحذف: قُصّ «{name}»؛ حُفظت النسخة السابقة مع « - old» بنفس الصيغة وضُبط title مع الحفاظ على artist وباقي البيانات الوصفية الأصلية.",
+        "status_cut_done_delete_old": "تم الحذف: قُصّ «{name}»؛ حُذفت النسخة القديمة بعد التحقق وضُبط title مع الحفاظ على artist وباقي البيانات الوصفية الأصلية.",
         "status_cut_done_missing": " (لم يظهر الملف في التقرير الحالي؛ اضغط «بدء الفحص» مرة أخرى.)",
         "status_cut_cancelled": "توقّف الحذف. الأصل دون تعديل (أو أُعيدت تسميته مع « - old» بنفس الصيغة). أعد الفحص إذا أُنشئ ملف جديد.",
         "status_cut_failed": "انتهى الحذف بخطأ (رمز الخروج {code}). راجع تبويب «سجل التشغيل» للتفاصيل.",
@@ -707,8 +722,8 @@ def fmt_duration_short(seconds, lang: str | None = None) -> str:
     return f"{s:.0f} {t('unit_sec', code)}"
 
 
-def peak_level_info(peak, lang: str | None = None) -> tuple[str, str]:
-    """Return (css_class, label) for a gap peak level in dBFS."""
+def peak_level_info(peak, lang: str | None = None, mean=None) -> tuple[str, str]:
+    """Return (css_class, label) for a gap level in dBFS; mean downgrades brief spikes."""
     code = normalize_lang(lang)
     if peak is None:
         return "", t("dash", code)
@@ -716,9 +731,16 @@ def peak_level_info(peak, lang: str | None = None) -> tuple[str, str]:
         v = float(peak)
     except (TypeError, ValueError):
         return "", t("dash", code)
+    mv = None
+    if mean is not None:
+        try:
+            mv = float(mean)
+        except (TypeError, ValueError):
+            mv = None
     if v <= -55:
         cls, key = "quiet", "level_quiet"
-    elif v <= -35:
+    elif v <= -35 or (mv is not None and mv <= -50):
+        # Single brief click/beep inside dead silence should not raise a loud warning.
         cls, key = "low", "level_low"
     else:
         cls, key = "loud", "level_loud"

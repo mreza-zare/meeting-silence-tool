@@ -199,12 +199,15 @@ def _is_under(path: str, folder: str) -> bool:
     return p.startswith(f.rstrip("\\/") + os.sep)
 
 
-def peak_label(peak, lang: str = DEFAULT_LANG) -> str:
-    cls, label = peak_level_info(peak, lang)
+def peak_label(peak, lang: str = DEFAULT_LANG, mean=None) -> str:
+    cls, label = peak_level_info(peak, lang, mean)
     if not cls:
         return label
     warn = " ⚠" if cls == "loud" else ""
-    db = f"{float(peak):.0f} dB"
+    if mean is not None:
+        db = f"avg {float(mean):.0f} / pk {float(peak):.0f} dB"
+    else:
+        db = f"{float(peak):.0f} dB"
     if is_rtl(lang):
         return f"{label}{warn} · \u200e{db}\u200e"
     return f"{label}{warn} · {db}"
@@ -576,6 +579,7 @@ class MainWindow(QMainWindow):
         self._cut_batch_ok = 0
         self._cut_batch_failed = 0
         self._cut_last_ok_target = ""
+        self._cut_last_delete_old = False
         self._cut_last_exit_code = 0
         self._just_cut_keys: set[str] = set()
         self._gap_overrides: dict[str, dict[int, tuple[float, float]]] = {}
@@ -684,18 +688,13 @@ class MainWindow(QMainWindow):
         for r in range(self.gaps_table.rowCount()):
             pk_it = self.gaps_table.item(r, 6)
             if pk_it is not None and r < len(notes):
-                peak = notes[r].get("peak_db")
-                try:
-                    pv = float(peak) if peak is not None else None
-                except (TypeError, ValueError):
-                    pv = None
-                if pv is not None:
-                    if pv > -35:
-                        pk_it.setForeground(self._color("peak_loud"))
-                    elif pv <= -55:
-                        pk_it.setForeground(self._color("peak_quiet"))
-                    else:
-                        pk_it.setForeground(self._color("ink"))
+                cls, _ = peak_level_info(notes[r].get("peak_db"), self.lang, notes[r].get("mean_db"))
+                if cls == "loud":
+                    pk_it.setForeground(self._color("peak_loud"))
+                elif cls == "quiet":
+                    pk_it.setForeground(self._color("peak_quiet"))
+                else:
+                    pk_it.setForeground(self._color("ink"))
 
     def _tr(self, key: str, **kwargs) -> str:
         return tr_text(key, self.lang, **kwargs)
@@ -776,6 +775,8 @@ class MainWindow(QMainWindow):
         self.remove_gaps_btn.setToolTip(self._tr("gui_remove_gaps_tip"))
         self.edit_gap_btn.setText(self._tr("gui_edit_gap"))
         self.edit_gap_btn.setToolTip(self._tr("gui_edit_gap_tip"))
+        self.keep_old_cb.setText(self._tr("gui_keep_old"))
+        self.keep_old_cb.setToolTip(self._tr("gui_keep_old_tip"))
         self.gaps_table.setHorizontalHeaderLabels([
             self._tr("gui_gaps_col_sel"), "#", self._tr("gui_gaps_col_start"),
             self._tr("gui_gaps_col_end"), self._tr("gui_gaps_col_len"),
@@ -1091,6 +1092,11 @@ class MainWindow(QMainWindow):
         self.edit_gap_btn.setEnabled(False)
         self.edit_gap_btn.clicked.connect(self.edit_selected_gap)
         gap_bar.addWidget(self.edit_gap_btn)
+        self.keep_old_cb = QCheckBox(self._tr("gui_keep_old"))
+        self.keep_old_cb.setChecked(True)
+        self.keep_old_cb.setToolTip(self._tr("gui_keep_old_tip"))
+        self.keep_old_cb.toggled.connect(lambda v: self.settings.setValue("keep_old_backup", bool(v)))
+        gap_bar.addWidget(self.keep_old_cb)
         self.gap_sel_label = QLabel("", objectName="muted")
         gap_bar.addWidget(self.gap_sel_label)
         gap_bar.addStretch(1)
@@ -1150,6 +1156,11 @@ class MainWindow(QMainWindow):
             self.spin_min.setValue(int(self.settings.value("min_minutes", default_min)))
         except Exception:
             self.spin_min.setValue(default_min)
+        raw_keep = self.settings.value("keep_old_backup", True)
+        keep_old = raw_keep if isinstance(raw_keep, bool) else str(raw_keep).strip().lower() not in ("false", "0", "no")
+        self.keep_old_cb.blockSignals(True)
+        self.keep_old_cb.setChecked(keep_old)
+        self.keep_old_cb.blockSignals(False)
         folder = self.settings.value("last_folder", "")
         if folder and Path(str(folder)).is_dir():
             self._set_folder(str(folder))
@@ -1158,6 +1169,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("min_minutes", self.spin_min.value())
         self.settings.setValue("last_folder", self.path_edit.text().strip())
+        self.settings.setValue("keep_old_backup", self.keep_old_cb.isChecked())
 
     def _set_folder(self, folder: str, *, sync: bool = False) -> None:
         folder = os.path.normpath(folder)
@@ -1540,7 +1552,7 @@ class MainWindow(QMainWindow):
                 fmt_clock(float(n.get("end", 0.0))),
                 fmt_hms(float(n.get("length", 0.0))),
                 "",
-                peak_label(n.get("peak_db"), self.lang),
+                peak_label(n.get("peak_db"), self.lang, n.get("mean_db")),
             ]
             if ov is not None:
                 range_txt = f"{fmt_clock(eff_s)} – {fmt_clock(eff_e)}"
@@ -1567,16 +1579,11 @@ class MainWindow(QMainWindow):
                     orig_txt = f"{fmt_clock_exact(det_cut_s)} – {fmt_clock_exact(det_cut_e)}"
                     it.setToolTip(self._tr("gui_gap_tip_edited", dur=fmt_hms(eff_len), orig=orig_txt))
                 elif c == 6:
-                    peak = n.get("peak_db")
-                    try:
-                        pv = float(peak) if peak is not None else None
-                    except (TypeError, ValueError):
-                        pv = None
-                    if pv is not None:
-                        if pv > -35:
-                            it.setForeground(self._color("peak_loud"))
-                        elif pv <= -55:
-                            it.setForeground(self._color("peak_quiet"))
+                    cls, _ = peak_level_info(n.get("peak_db"), self.lang, n.get("mean_db"))
+                    if cls == "loud":
+                        it.setForeground(self._color("peak_loud"))
+                    elif cls == "quiet":
+                        it.setForeground(self._color("peak_quiet"))
                 self.gaps_table.setItem(table_row, c, it)
 
             holder = QWidget()
@@ -1783,8 +1790,10 @@ class MainWindow(QMainWindow):
         name = os.path.basename(path)
         stem = Path(path).stem
         old_preview = unique_old_path(path).name
+        delete_old = not self.keep_old_cb.isChecked()
+        body_key = "dlg_confirm_cut_body_delete_old" if delete_old else "dlg_confirm_cut_body"
         text = self._tr(
-            "dlg_confirm_cut_body",
+            body_key,
             n=len(picks), dur=fmt_hms(total_cut), name=name,
             old_name=old_preview, stem=stem,
         )
@@ -1825,6 +1834,8 @@ class MainWindow(QMainWindow):
             cmd_args += ["--ranges", ",".join(ranges_parts)]
         if max_peak_val is not None:
             cmd_args += ["--max-gap-peak-db", f"{max_peak_val:g}"]
+        if delete_old:
+            cmd_args.append("--delete-old")
 
         self._cleanup_paths_file()
         if not self._cut_busy():
@@ -1832,6 +1843,7 @@ class MainWindow(QMainWindow):
             self._cut_batch_ok = 0
             self._cut_batch_failed = 0
             self._cut_last_ok_target = ""
+            self._cut_last_delete_old = False
             self._cut_last_exit_code = 0
             self._just_cut_keys.clear()
             self._report_dirty = False
@@ -1844,6 +1856,7 @@ class MainWindow(QMainWindow):
             "path": path,
             "name": name,
             "has_video": bool(f.get("has_video")),
+            "delete_old": delete_old,
             "picks": list(picks),
             "cmd_args": cmd_args,
             "buf": "",
@@ -1910,9 +1923,10 @@ class MainWindow(QMainWindow):
         proc.errorOccurred.connect(lambda err, j=job: self._on_cut_job_error(j, err))
         job["proc"] = proc
         self._cut_jobs[job["key"]] = job
+        del_flag = " --delete-old" if job.get("delete_old") else ""
         self._append_log(
             f"$ [{job['name']}] python silence_tool.py cut-gaps \"{job['name']}\" "
-            f"--gaps {','.join(str(i) for i in job['picks'])} --no-report")
+            f"--gaps {','.join(str(i) for i in job['picks'])} --no-report{del_flag}")
         proc.start(sys.executable, job["cmd_args"])
 
     def _update_cut_status(self) -> None:
@@ -1925,7 +1939,8 @@ class MainWindow(QMainWindow):
         if total == 1 and active == 1 and queued == 0:
             job = next(iter(self._cut_jobs.values()))
             self.progress.setRange(0, 0)
-            self.status_label.setText(self._tr("status_cutting", n=len(job["picks"]), name=job["name"]))
+            st_key = "status_cutting_delete_old" if job.get("delete_old") else "status_cutting"
+            self.status_label.setText(self._tr(st_key, n=len(job["picks"]), name=job["name"]))
             return
         if active or queued or self._report_proc is not None:
             if done > 0 and total > 0:
@@ -1996,6 +2011,7 @@ class MainWindow(QMainWindow):
             if exit_status == QProcess.NormalExit and exit_code == 0:
                 self._cut_batch_ok += 1
                 self._cut_last_ok_target = job["path"]
+                self._cut_last_delete_old = bool(job.get("delete_old"))
                 self._just_cut_keys.add(job["key"])
                 self._gap_overrides.pop(job["key"], None)
                 self._request_report_rebuild()
@@ -2088,7 +2104,8 @@ class MainWindow(QMainWindow):
                 if not selected and not self.show_all_cb.isChecked():
                     self.show_all_cb.setChecked(True)
                     selected = self._select_file_by_path(target)
-            msg = self._tr("status_cut_done", name=os.path.basename(target or last_src))
+            done_key = "status_cut_done_delete_old" if self._cut_last_delete_old else "status_cut_done"
+            msg = self._tr(done_key, name=os.path.basename(target or last_src))
             if target and not selected:
                 msg += self._tr("status_cut_done_missing")
             self.status_label.setText(msg)

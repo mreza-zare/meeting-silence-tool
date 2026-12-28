@@ -47,6 +47,7 @@ from st_core import (
     load_cache_entry,
     now_iso,
     plan_workers,
+    prune_missing_cache,
     read_json,
     save_cache_entry,
     write_json,
@@ -219,7 +220,13 @@ def cmd_scan(args) -> int:
 def cmd_report(args) -> int:
     ensure_dirs()
     from st_report import generate_report
+    if getattr(args, "prune_missing", False):
+        pruned = prune_missing_cache()
+        print(f"Pruned missing cache entries: {pruned} (moved to reports/cache/cut_done)")
     entries = load_all_cache()
+    missing = sum(1 for e in entries if e.get("path") and not os.path.isfile(str(e["path"])))
+    if missing:
+        print(f"[warn] {missing} cached file(s) are missing on disk; run 'report --prune-missing' to retire them.")
     thr = DEFAULT_THRESHOLD
     if entries:
         thrs = [float((e.get("params") or {}).get("threshold", DEFAULT_THRESHOLD)) for e in entries]
@@ -263,6 +270,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_scan)
 
     rp = sub.add_parser("report", help="rebuild reports from cached analysis")
+    rp.add_argument("--prune-missing", action="store_true",
+                    help="move cache entries for missing files into reports/cache/cut_done before rebuilding")
     add_common(rp)
     rp.set_defaults(func=cmd_report)
 
@@ -279,6 +288,8 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--quality", type=int, default=21,
                     help="x264 CRF / NVENC CQ, lower = better quality (default 21)")
     cp.add_argument("--overwrite", action="store_true", help="overwrite existing outputs in --out mode")
+    cp.add_argument("--set-title", action="store_true",
+                    help="set output title metadata to the filename stem (preserving artist/other tags)")
     cp.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
                     help="parallel cut processes; 0 (default) = auto (parallel audio / up to 2 NVENC exact, "
                          "sequential smart copy / x264)")
@@ -297,6 +308,8 @@ def build_parser() -> argparse.ArgumentParser:
     gp.add_argument("--no-rescan", action="store_true", help="do not re-analyze the new file after cutting")
     gp.add_argument("--no-report", action="store_true",
                     help="do not rebuild reports after cutting (useful when queuing multiple jobs)")
+    gp.add_argument("--delete-old", action="store_true",
+                    help="delete the '<name> - old.<ext>' backup immediately after the new file is verified and installed")
     gp.add_argument("--mode", choices=["smart", "exact"], default="smart",
                     help="smart = lossless stream copy aligned to keyframes (default); exact = re-encode for exact cut points")
     gp.add_argument("--encoder", choices=["auto", "nvenc", "x264"], default="auto",

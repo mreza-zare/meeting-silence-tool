@@ -285,6 +285,8 @@ class SmokeTests(unittest.TestCase):
         prev_min = settings.value("min_minutes")
         had_theme = settings.contains("theme")
         prev_theme = settings.value("theme")
+        had_keep_old = settings.contains("keep_old_backup")
+        prev_keep_old = settings.value("keep_old_backup")
         orig_vlc = gui_app._VLC_CACHE
         orig_gui_rep = (gui_app.REPORTS_DIR, gui_app.REPORT_JSON, gui_app.REPORT_HTML)
         gui_app.REPORTS_DIR = st_report.REPORTS_DIR
@@ -294,11 +296,17 @@ class SmokeTests(unittest.TestCase):
             settings.remove("language")
             settings.remove("min_minutes")
             settings.remove("theme")
+            settings.remove("keep_old_backup")
             gui_app.REPORT_JSON.unlink(missing_ok=True)
             win = gui_app.MainWindow()
             self.assertEqual(st_core.DEFAULT_MIN_SILENCE, 300.0)
             self.assertEqual(win.spin_min.value(), 5)
             self.assertEqual(win.theme, "dark")
+            self.assertTrue(win.keep_old_cb.isChecked())
+            win.keep_old_cb.setChecked(False)
+            self.assertFalse(settings.value("keep_old_backup", type=bool))
+            win.keep_old_cb.setChecked(True)
+            self.assertTrue(settings.value("keep_old_backup", type=bool))
             self.assertIsInstance(win.lang_combo.itemDelegate(), gui_app._ComboPopupDelegate)
             st_report.generate_report(300.0, 0.4, lang="en")
             win._set_folder(str(media_dir), sync=True)
@@ -365,6 +373,10 @@ class SmokeTests(unittest.TestCase):
                 settings.setValue("theme", prev_theme)
             else:
                 settings.remove("theme")
+            if had_keep_old:
+                settings.setValue("keep_old_backup", prev_keep_old)
+            else:
+                settings.remove("keep_old_backup")
         _ = app  # keep ref alive during test
 
     def test_unique_old_path_and_discover_skips_old_backups(self) -> None:
@@ -641,10 +653,11 @@ class SmokeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mcp_server.cut_gaps(str(clip), gaps=[1], ranges={"1": "00:01:00"}, dry_run=True)
         with mock.patch.object(mcp_server, "_run_cli", return_value={"ok": True, "exit_code": 0}) as run_mock:
-            mcp_server.cut_gaps(str(clip), gaps=[1], ranges={"1": "00:05:00-00:12:00"}, dry_run=True)
+            mcp_server.cut_gaps(str(clip), gaps=[1], ranges={"1": "00:05:00-00:12:00"}, delete_old=True, dry_run=True)
             passed_cmd = run_mock.call_args[0][0]
             self.assertIn("--ranges", passed_cmd)
             self.assertIn("1=00:05:00-00:12:00", passed_cmd)
+            self.assertIn("--delete-old", passed_cmd)
 
         # End-to-end stdio JSON-RPC handshake over real pipes.
         proc = subprocess.Popen(
@@ -702,6 +715,94 @@ class SmokeTests(unittest.TestCase):
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+
+    def test_peak_level_info_uses_mean_db_to_downgrade_spikes(self) -> None:
+        from gui import app as gui_app
+
+        self.assertEqual(st_i18n.peak_level_info(-15.0, "en", mean=-90.0), ("low", "Low"))
+        self.assertEqual(st_i18n.peak_level_info(-15.0, "en", mean=-30.0), ("loud", "Loud"))
+        self.assertEqual(st_i18n.peak_level_info(-15.0, "en"), ("loud", "Loud"))
+        self.assertEqual(st_i18n.peak_level_info(-60.0, "en", mean=-90.0), ("quiet", "Quiet"))
+        badge = st_report._level_badge(-15.0, -90.0, "en")
+        self.assertIn("avg -90 / pk -15 dB", badge)
+        self.assertNotIn("⚠", badge)
+        self.assertIn("⚠", st_report._level_badge(-15.0, -30.0, "en"))
+        lbl = gui_app.peak_label(-15.0, "en", mean=-90.0)
+        self.assertIn("avg -90 / pk -15 dB", lbl)
+        self.assertNotIn("⚠", lbl)
+
+    def test_prune_missing_cache_and_cut_skips_missing(self) -> None:
+        existing = self.work / "present.mp4"
+        existing.write_bytes(b"0" * 32)
+        ghost = self.work / "gone.mp4"
+        for p in (existing, ghost):
+            st_core.save_cache_entry({
+                "v": st_core.CACHE_VERSION, "ok": True, "key": st_core.cache_key(str(p)),
+                "path": str(p), "size": 32, "mtime": 1.0,
+                "params": {"threshold": 0.5, "dead_db": st_core.DEAD_DB},
+                "duration": 1200.0, "has_video": True, "has_audio": True,
+                "speech_intervals": [[0.0, 200.0], [800.0, 1200.0]], "speech_seconds": 600.0,
+                "gaps": [[200.0, 800.0, -70.0, -60.0]],
+            })
+        rc = st_cut.run_cut_command(SimpleNamespace(
+            in_place=False, out=str(self.work / "out"), dry_run=True, only=[], limit=0,
+            mode="smart", encoder="auto", quality=21, overwrite=False,
+            min_silence=300.0, pad=0.4, max_gap_peak_db=None, workers=0, lang="en",
+            set_title=False,
+        ))
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(st_core.load_all_cache()), 2)
+        self.assertEqual(st_core.prune_missing_cache(), 1)
+        remaining = [e["path"] for e in st_core.load_all_cache()]
+        self.assertEqual(remaining, [str(existing)])
+        self.assertTrue((st_core.CUT_DONE_DIR / f"{st_core.cache_key(str(ghost))}.json").is_file())
+
+    def test_cut_set_title_and_cut_gaps_delete_old(self) -> None:
+        if not _has_ffmpeg():
+            self.skipTest("ffmpeg not available")
+        src1 = self.work / "Batch Title.mp3"
+        src2 = self.work / "Trim Clean.mp3"
+        for src in (src1, src2):
+            _run_ff(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=12",
+                     "-metadata", "title=Old Title",
+                     "-metadata", "artist=Speaker X",
+                     "-c:a", "libmp3lame", "-b:a", "128k", "-id3v2_version", "3", str(src)])
+            st = os.stat(src)
+            info = st_core.probe_media(str(src))
+            st_core.save_cache_entry({
+                "v": st_core.CACHE_VERSION, "ok": True, "key": st_core.cache_key(str(src)),
+                "path": str(src), "size": st.st_size, "mtime": round(st.st_mtime, 3),
+                "params": {"threshold": 0.5, "dead_db": st_core.DEAD_DB},
+                **info, "speech_intervals": [[0.0, 3.0], [9.0, 12.0]],
+                "gaps": [[3.0, 9.0, -70.0, -65.0]], "speech_seconds": 6.0,
+            })
+
+        # cut --set-title sets title metadata to stem while preserving artist.
+        out_dir = self.work / "title_out"
+        rc1 = st_cut.run_cut_command(SimpleNamespace(
+            in_place=False, out=str(out_dir), dry_run=False, only=[src1.name], limit=0,
+            mode="smart", encoder="auto", quality=21, overwrite=True,
+            min_silence=5.0, pad=0.4, max_gap_peak_db=None, workers=0, lang="en",
+            set_title=True,
+        ))
+        self.assertEqual(rc1, 0)
+        out_mp3 = st_cut.mirrored_target(str(src1), str(out_dir), ".mp3")
+        tags1 = _read_tags(out_mp3)
+        self.assertEqual(tags1.get("title"), "Batch Title")
+        self.assertEqual(tags1.get("artist"), "Speaker X")
+
+        # cut-gaps --delete-old removes backup only after verified swap.
+        rc2 = st_cut.run_cut_gaps_command(SimpleNamespace(
+            path=str(src2), gaps="1", dry_run=False, no_rescan=True, no_report=True,
+            delete_old=True, mode="smart", encoder="auto", quality=21,
+            min_silence=5.0, pad=0.4, max_gap_peak_db=None, lang="en",
+        ))
+        self.assertEqual(rc2, 0)
+        self.assertTrue(src2.is_file())
+        self.assertFalse((self.work / "Trim Clean - old.mp3").exists())
+        tags2 = _read_tags(src2)
+        self.assertEqual(tags2.get("title"), "Trim Clean")
+        self.assertEqual(tags2.get("artist"), "Speaker X")
 
 
 if __name__ == "__main__":

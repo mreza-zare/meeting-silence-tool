@@ -812,6 +812,10 @@ def run_cut_command(args) -> int:
     total_cached = len(entries)
     if args.only:
         entries = [e for e in entries if any(s.lower() in e["path"].lower() for s in args.only)]
+    missing_entries = [e for e in entries if not os.path.isfile(str(e.get("path", "")))]
+    if missing_entries:
+        entries = [e for e in entries if os.path.isfile(str(e.get("path", "")))]
+        print(f"[warn] skipping {len(missing_entries)} missing cached file(s); run 'report --prune-missing' to retire them.")
     entries.sort(key=lambda e: natural_key(e["path"]))
 
     statuses = Counter()
@@ -993,9 +997,10 @@ def run_cut_command(args) -> int:
         if w <= 1:
             for p in group:
                 e, plan = p["entry"], p["plan"]
+                meta = {"title": Path(e["path"]).stem} if getattr(args, "set_title", False) else None
                 print(f"[{done_idx + 1}/{total_n}] {e['path']}", flush=True)
                 try:
-                    res = cut_one(e, plan, args, encoder)
+                    res = cut_one(e, plan, args, encoder, metadata=meta)
                 except Exception as exc:  # noqa: BLE001
                     res = {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
                 _report_result(p, res)
@@ -1004,8 +1009,9 @@ def run_cut_command(args) -> int:
         w_mode = "manual" if req_workers > 0 else "auto"
         print(f"Running {len(group)} {label} job(s) with {w} parallel worker(s) ({w_mode}).", flush=True)
         def _job(p: dict) -> dict:
+            meta = {"title": Path(p["entry"]["path"]).stem} if getattr(args, "set_title", False) else None
             try:
-                return cut_one(p["entry"], p["plan"], args, encoder, show_progress=False)
+                return cut_one(p["entry"], p["plan"], args, encoder, metadata=meta, show_progress=False)
             except Exception as exc:  # noqa: BLE001
                 return {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
         with cf.ThreadPoolExecutor(max_workers=w) as ex:
@@ -1113,7 +1119,10 @@ def run_cut_gaps_command(args) -> int:
     print(f"Selected gaps: {', '.join(str(i) for i in picks)}{edited_note} | cut {fmt_hms(cut_s)} | "
           f"duration {fmt_hms(duration)} -> {fmt_hms(keep_s)}")
     if getattr(args, "dry_run", False):
-        print(f"Would keep the old file as: {unique_old_path(src)}")
+        if getattr(args, "delete_old", False):
+            print(f"Would temporarily rename the old file to {unique_old_path(src)}, then delete it after verification.")
+        else:
+            print(f"Would keep the old file as: {unique_old_path(src)}")
         print(f"Would write the new file: {target} (title: {stem}; original artist/other metadata preserved)")
         print("Dry run only: nothing was modified.")
         return 0
@@ -1144,10 +1153,24 @@ def run_cut_gaps_command(args) -> int:
     backup = res.get("backup") or str(unique_old_path(src))
     print(f"OK in {res['elapsed']:.1f}s -> {target} ({res['out_size'] / 1e6:.1f} MB, "
           f"{fmt_hms(res['out_dur'])})")
-    print(f"Old file kept as: {backup}")
+    backup_note = f"backup {backup}"
+    if getattr(args, "delete_old", False):
+        bp = Path(backup)
+        if bp.is_file() and os.path.normcase(os.path.abspath(backup)) != os.path.normcase(os.path.abspath(str(target))):
+            try:
+                bp.unlink()
+                print(f"Old file deleted after verification: {backup}")
+                backup_note = f"backup deleted ({backup})"
+            except OSError as exc:
+                print(f"[warn] could not delete backup {backup}: {exc}")
+                backup_note = f"backup kept ({backup})"
+        else:
+            print(f"[warn] backup path unexpected or missing, nothing deleted: {backup}")
+    else:
+        print(f"Old file kept as: {backup}")
     print(f"Metadata: title={stem!r} (original artist/other metadata preserved)")
     append_log("cut_run.log",
-               f"OK {src} -> {target} (selected gaps {picks}{edited_note}, backup {backup})")
+               f"OK {src} -> {target} (selected gaps {picks}{edited_note}, {backup_note})")
 
     if not getattr(args, "no_rescan", False):
         print(f"Re-analyzing updated file: {target}", flush=True)

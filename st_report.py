@@ -44,12 +44,16 @@ def collect_items(min_silence: float, pad: float, max_gap_peak_db=None):
     return items
 
 
-def _level_badge(peak, lang: str = DEFAULT_LANG):
-    cls, label = peak_level_info(peak, lang)
+def _level_badge(peak, mean=None, lang: str = DEFAULT_LANG):
+    cls, label = peak_level_info(peak, lang, mean)
     if not cls:
         return f'<span class="lvl">{html.escape(label)}</span>'
     warn = " ⚠" if cls == "loud" else ""
-    return f'<span class="lvl {cls}">{html.escape(label)} ({float(peak):.0f} dB){warn}</span>'
+    if mean is not None:
+        detail = f"avg {float(mean):.0f} / pk {float(peak):.0f} dB"
+    else:
+        detail = f"{float(peak):.0f} dB"
+    return f'<span class="lvl {cls}">{html.escape(label)} <span dir="ltr">({detail})</span>{warn}</span>'
 
 
 CSS = r"""
@@ -241,7 +245,7 @@ def _row_html(idx: int, it: dict, min_silence_label: str, lang: str = DEFAULT_LA
                 f'<td class="t">{fmt_clock(n["start"])}</td>'
                 f'<td class="t">{fmt_clock(n["end"])}</td>'
                 f'<td class="t">{fmt_hms(n["length"])}</td>'
-                f'<td>{_level_badge(n["peak_db"], lang)}</td>'
+                f'<td>{_level_badge(n["peak_db"], n.get("mean_db"), lang)}</td>'
                 f'<td class="t">{cut_range}</td>'
                 f'<td class="t">{cut_len}</td></tr>'
             )

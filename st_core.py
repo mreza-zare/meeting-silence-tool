@@ -351,6 +351,26 @@ def load_all_cache() -> list[dict]:
     return out
 
 
+def prune_missing_cache() -> int:
+    """Move cache entries whose source file no longer exists into cache/cut_done."""
+    if not CACHE_DIR.is_dir():
+        return 0
+    CUT_DONE_DIR.mkdir(parents=True, exist_ok=True)
+    moved = 0
+    for f in list(CACHE_DIR.glob("*.json")):
+        e = read_json(f)
+        if not isinstance(e, dict):
+            continue
+        p = e.get("path")
+        if p and not os.path.isfile(str(p)):
+            try:
+                os.replace(f, CUT_DONE_DIR / f.name)
+                moved += 1
+            except OSError:
+                pass
+    return moved
+
+
 def save_cache_entry(entry: dict) -> None:
     write_json(cache_path_for(entry["path"]), entry)
 

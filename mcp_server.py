@@ -577,6 +577,7 @@ def cut_gaps(
     pad: str | None = None,
     max_gap_peak_db: float | None = None,
     no_rescan: bool = False,
+    delete_old: bool = False,
     lang: Literal["en", "fa", "ar"] = "en",
     dry_run: bool = True,
 ) -> dict[str, Any]:
@@ -587,7 +588,8 @@ def cut_gaps(
     allow shortening, lengthening, or cutting a formerly protected/too-short gap).
     Defaults to dry_run=True to show the planned duration and " - old" backup path
     without touching the file. Pass dry_run=False to execute: the untouched
-    original is renamed to <stem> - old.<ext> ( - old2, ...), the new file keeps the
+    original is renamed to <stem> - old.<ext> ( - old2, ...) — or deleted right
+    after verified install when delete_old=True — the new file keeps the
     original name with title set to the file stem (preserving original artist/contributors
     and other tags), and the updated file is re-analyzed unless no_rescan=True.
     """
@@ -628,6 +630,8 @@ def cut_gaps(
         cmd.append("--dry-run")
     if no_rescan:
         cmd.append("--no-rescan")
+    if delete_old:
+        cmd.append("--delete-old")
     res = _run_cli(cmd, timeout=300 if dry_run else 14400)
     res["dry_run"] = dry_run
     res["params"] = {
