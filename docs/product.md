@@ -1,51 +1,51 @@
-# محصول
+# Product
 
-وضعیت: فعلی. مخاطب: کاربران و تغییردهندگان رفتار ابزار. این سند هدف، قواعد و محدودیت‌های محصول را تعیین می‌کند؛ ساختار فنی در [architecture.md](architecture.md)، تصمیم‌ها در [decisions.md](decisions.md) و روش اجرا/نصب در [README](../README.md) است.
+Status: current. Audience: users and anyone changing tool behavior. This document defines product goals, observable rules, and limitations; technical structure is in [architecture.md](architecture.md), decisions in [decisions.md](decisions.md), and usage/setup in [README](../README.md).
 
-## هدف و کاربران
+## Goal and Users
 
-ابزار برای کاربر فارسی‌زبان روی ویندوز است که ضبط‌های Google Meet و فایل‌های صوتی/ویدئویی رایج (MP4/MKV/MP3/AAC و ...) را در یک یا چند پوشه دارد. مسئله این است که پیدا کردن و حذف بازه‌های بسیار طولانی بدون گفتار (پیش‌فرض ≥ ۱۰ دقیقه) به‌صورت دستی ساعت‌ها وقت می‌برد؛ ابزار این کار را خودکار، قابل‌ازسرگیری و کم‌هزینه انجام می‌دهد. کاربر روزمره می‌تواند بدون خط فرمان از پنجره گرافیکی (`MeetingSilenceTool.exe`) استفاده کند.
+A Windows desktop and CLI tool for recorded Google Meet sessions and common audio/video files (MP4/MKV/MP3/AAC, etc.), supporting **English (`en`, primary and default)**, **Persian (`fa`)**, and **Arabic (`ar`)**. Manually finding and removing very long no-speech stretches (default ≥ 10 minutes) takes hours; this tool automates it reliably, resumable across interruptions, and with minimal resource impact. Everyday users can work entirely through the desktop GUI (`MeetingSilenceTool.exe`) and switch languages live.
 
-## قابلیت‌ها (وضعیت فعلی)
+## Capabilities (Current State)
 
-- **پنجره گرافیکی (`MeetingSilenceTool.exe`)**: انتخاب پوشه (یا کشیدن و رها کردن آن)، نمایش فهرست فایل‌های قابل‌بررسی پوشه با مربع انتخاب (پیش‌فرض همه تیک‌خورده، با «انتخاب همه» و «هیچ‌کدام»)، تعیین حداقل طول سکوت، اجرای همان `scan` روی فایل‌های تیک‌خورده با پیشرفت/توقف/ادامه، نمایش خلاصه و بازه‌های سکوت هر فایل با فیلتر پوشه انتخاب‌شده و فایل‌های بدون سکوت، دکمه **«▶ پخش»** کنار هر بازه سکوت برای پخش همان فایل از نقطه شروع آن بازه با VLC (نوار پیشرفت، نمایش زمان و جلو/عقب بردن)، **انتخاب بازه‌های دلخواه با مربع کنار هر بازه و حذف فقط همان بازه‌ها با دکمه «حذف بازه‌های انتخاب‌شده»** برای فایل‌های ویدئویی و صوتی (با تأیید، نگه‌داشتن فایل قبلی با پسوند `.old`، ساخت فایل جدید با همان نام اصلی و متادیتای `title`/`artist`، و به‌روزرسانی گزارش)، و دکمه‌های باز کردن گزارش HTML و پوشه گزارش‌ها. خروجی‌ها همان گزارش مرکزی `reports/` است.
-- **اسکن (`scan`)**: کشف بازگشتی فایل‌های رسانه‌ای از مسیرهای داده‌شده (یا `MEETING_SILENCE_ROOTS`)؛ تشخیص گفتار با Silero VAD محلی؛ تعداد worker خودکار بر پایه هسته‌های فیزیکی CPU، رم آزاد و تعداد فایل‌ها (با `--workers N` قابل تغییر)؛ ذخیره نتیجه هر فایل در کش؛ به‌روزرسانی گزارش در میانه کار؛ ادامه از همان‌جا پس از قطع.
-- **گزارش (`report` و پایان اسکن)**: `reports/report.html` فارسی راست‌به‌چپ با جستجو، فیلتر و بازه‌های هر فایل؛ `silence_summary.csv`، `silence_intervals.csv` (UTF-8 با BOM برای Excel) و `report.json`.
-- **برش (`cut`)**: پیش‌نمایش (`--dry-run`) با لیست فایل‌ها، مدت/حجم تقریبی و فضای لازم (ذخیره در `reports/cut_plan.csv`)؛ برش درجا (`--in-place`) یا در پوشه خروجی با حفظ ساختار مسیر (`--out`)؛ بررسی خروجی با `ffprobe` پیش از جایگزینی/تحویل؛ ثبت در `reports/logs/cut_log.jsonl`.
-- **حذف بازه‌های انتخابی (`cut-gaps`)**: حذف فقط بازه‌های شماره‌گذاری‌شده (شماره ۱-based گزارش، مثل `--gaps 1,3`) از یک فایل اسکن‌شده — هم ویدئو و هم صدا؛ فایل اصلی دست‌نخورده با پسوند `.old` (و در صورت وجود، `.old2`، `.old3`، ...) در همان پوشه می‌ماند؛ فایل جدید با همان نام اصلی و `title`/`artist` برابر نام اصلی (بدون پسوند) ساخته می‌شود؛ سپس فایل جدید دوباره تحلیل و گزارش بازسازی می‌شود (با `--no-rescan` قابل رد کردن) و رکورد با `backup` و `metadata` در `cut_log.jsonl` ثبت می‌شود.
-- **حالت‌های برش ویدئو**: `smart` (پیش‌فرض) کپی مستقیم جریان‌ها بدون بازکدگذاری و هم‌تراز با کی‌فریم‌ها؛ `exact` بازکدگذاری با NVENC یا x264.
-- **فایل‌های صوتی**: همیشه برش دقیق با بازکدگذاری (MP3→MP3، AAC/سایر→m4a).
-- **اجرای سریع**: `1_scan_all.bat` (اسکن)، `2_cut_preview.bat` (پیش‌نمایش)، `3_cut_inplace.bat` (برش درجا با تأیید).
+- **Desktop GUI (`MeetingSilenceTool.exe`):** Folder picker (or drag-and-drop), checkbox list of scannable files (all checked by default, with **Select all** / **Select none**), live **Language** switcher (`English` / `فارسی` / `العربية` with automatic `LTR`/`RTL` layout), minimum-silence control, running `scan` on checked files with live progress/stop/resume, results summary and per-file gap table with folder and non-silent filters, **▶ Play** button per gap to launch playback from its start timestamp (VLC preferred), **checkbox selection and selective removal of chosen gaps** for video and audio files (confirm dialog, `.old` backup, original filename kept, `title`/`artist` metadata set, report updated), and shortcuts to open the HTML report and `reports/` folder. All outputs share the central `reports/` directory.
+- **Scan (`scan`):** Recursive media discovery from given paths (or `MEETING_SILENCE_ROOTS`); local Silero VAD speech detection; automatic worker sizing from physical CPU cores, free RAM, and pending files (overridable via `--workers N`); per-file JSON cache; periodic report rebuilds; resumable after interruption.
+- **Report (`report` and end of `scan`):** `reports/report.html` generated in `--lang` (`en` LTR default, `fa`/`ar` RTL) with search, status filters, and expandable gap tables; `silence_summary.csv`, `silence_intervals.csv` (UTF-8 with BOM for Excel), and `report.json`.
+- **Batch cut (`cut`):** Dry-run preview (`--dry-run`) showing files, estimated duration/size, and disk space (`reports/cut_plan.csv`); in-place replacement (`--in-place`) or exporting with preserved folder structure (`--out`); `ffprobe` verification before install; logging in `reports/logs/cut_log.jsonl`.
+- **Selective gap removal (`cut-gaps`):** Removes only the 1-based gap numbers from a single scanned file (video or audio, e.g., `--gaps 1,3`); keeps the untouched original as `.old` (`.old2`, `.old3`, …) in the same folder; writes the new file with the original name and `title`/`artist` set to the filename stem; re-analyzes the new file and rebuilds the report (skippable via `--no-rescan`); records `backup` and `metadata` in `cut_log.jsonl`.
+- **Video cut modes:** `smart` (default) performs lossless keyframe-aligned stream copy via direct `concat`; `exact` re-encodes with NVENC or x264.
+- **Audio files:** Always cut accurately by re-encoding (MP3 → MP3, AAC/others → `.m4a`).
+- **Quick-run scripts:** `1_scan_all.bat` (scan), `2_cut_preview.bat` (dry-run), `3_cut_inplace.bat` (in-place cut with confirmation).
 
-## جریان‌های اصلی
+## Core Workflows
 
-1. انتخاب پوشه در پنجره گرافیکی → «شروع بررسی» → مشاهده نتیجه‌ها (یا باز کردن `reports/report.html`)؛ سپس در صورت نیاز تیک زدن بازه‌های دلخواه و «حذف بازه‌های انتخاب‌شده» در همان پنجره، یا پیش‌نمایش/برش گروهی از خط فرمان.
-2. اسکن از خط فرمان → مرور `reports/report.html` → پیش‌نمایش برش → برش درجا، خروجی در پوشه دیگر، یا `cut-gaps` برای بازه‌های انتخابی.
-3. اجرای دوباره اسکن فقط فایل‌های تحلیل‌نشده یا تغییریافته را انجام می‌دهد (کش بر اساس مسیر، حجم، `mtime`، آستانه VAD، `DEAD_DB` و نسخه کش اعتبارسنجی می‌شود). فایل‌های `.old` (پشتیبان نسخه قبلی) پسوند رسانه‌ای ندارند و در اسکن دوباره نادیده گرفته می‌شوند.
-4. پس از برش درجا، کش فایل‌های برش‌خورده به `reports/cache/cut_done` منتقل و گزارش بازسازی می‌شود؛ پس از `cut-gaps` فایل جدید دوباره تحلیل می‌شود و کش تازه‌اش جایگزین گزارش می‌شود.
+1. Choose a folder in the GUI → **Start scan** → review **Results** (or open `reports/report.html`); optionally check gaps and click **Remove selected gaps**, or run batch cutting from the CLI.
+2. Run `scan` from the CLI → review `reports/report.html` → preview with `cut --dry-run` → cut with `--in-place`, `--out`, or `cut-gaps`.
+3. Re-running `scan` analyzes only new or changed files (cache validity checks path, size, `mtime`, VAD threshold, `DEAD_DB`, and `CACHE_VERSION`). `.old` backup files have no media extension and are ignored by discovery.
+4. After an in-place batch cut, caches of cut files move to `reports/cache/cut_done` and the report is rebuilt; after `cut-gaps`, the new file is re-analyzed and replaces the previous entry in the report.
 
-## قواعد قابل‌مشاهده
+## Observable Rules
 
-- بازه بدون گفتار وقتی گزارش/برش می‌شود که طولش **≥ `--min-silence`** باشد؛ پیش‌فرض ۶۰۰ ثانیه (۱۰ دقیقه، شامل خود ۶۰۰). در پنجره گرافیکی این مقدار با گام دقیقه (۱ تا ۱۴۴۰ دقیقه) تنظیم و به `scan` داده می‌شود.
-- نتایج گزارش مرکزی است: همه فایل‌های موجود در `reports/cache` در گزارش می‌آیند؛ پنجره گرافیکی به‌صورت پیش‌فرض فقط فایل‌های زیر پوشه انتخاب‌شده را نشان می‌دهد و با برداشتن تیک «فقط پوشه انتخاب‌شده» همه را نشان می‌دهد.
-- مرز گفتار: Silero VAD با آستانه پیش‌فرض ۰٫۵؛ بازه‌های گفتار با فاصله کمتر از ۰٫۴۵ ثانیه ادغام و ۰٫۱۵ ثانیه حاشیه ایمنی می‌گیرند. در برش، `--pad` (پیش‌فرض ۰٫۴ ثانیه) از هر طرف گفتار حفظ می‌شود؛ بازه‌های چسبیده به ابتدا/انتهای فایل تا خود انتها بریده می‌شوند.
-- برش فقط وقتی انجام می‌شود که طول قابل‌حذف ≥ ۰٫۲ ثانیه باشد. اگر `--max-gap-peak-db` تنظیم شده باشد، بازه‌هایی که اوج بلندی صدایشان از آن بیشتر است محافظت و برش نمی‌شوند (پیش‌فرض خاموش).
-- فایلی که در کل آن گفتار قابل‌تشخیص نباشد (`no_speech`) خودکار برش داده نمی‌شود.
-- اسکن به‌صورت پیش‌فرض خودکار منابع را مدیریت می‌کند: حداکثر یک worker per هسته فیزیکی CPU، محدود به رم آزاد با رزرو برای سیستم، اولویت پایین‌تر workerها (`Below Normal`)، و شروع فایل‌های بزرگ‌تر اول. VAD روی CPU اجرا می‌شود؛ GPU فقط در برش `exact` (NVENC در صورت وجود) استفاده می‌شود.
-- در `smart`: ممکن است چند ثانیه (در فایل‌های Meet حدود یک GOP ≈ ۴ ثانیه در هر مرز) سکوت بیشتر از برنامه اولیه حفظ شود تا هیچ گفتاری از دست نرود؛ مقدار اضافه در خروجی کنسول چاپ می‌شود. این حالت با `concat` مستقیم روی فایل اصلی اجرا می‌شود و فقط به فضای موقت حدود هم‌اندازه فایل اصلی نیاز دارد. اگر کی‌فریم‌ها نامناسب باشند، نیمی یا بیشتر از سکوت برنامه‌ریزی‌شده باقی بماند یا فضای دیسک کافی نباشد، همان فایل خودکار به `exact` برمی‌گردد.
-- در `exact` و فایل‌های صوتی: بازه‌های سکوت طولانی دیکود نمی‌شوند (پرش مستقیم به بازه‌های نگه‌داشته‌شده وقتی بازه‌ها کم و سکوت حذف‌شده قابل‌توجه باشد). در برش گروهی (`cut --workers 0` پیش‌فرض)، ابزار بر اساس سرعت واقعی موازی‌سازی می‌کند: فایل‌های صوتی تا سقف هسته‌های فیزیکی، ویدئوی `exact` با NVENC حداکثر ۲ کار هم‌زمان، و `smart`/`x264` تک‌رشته‌ای؛ همه با سقف فضای دیسک و رم آزاد.
-- در `exact`: ویدئو با `h264_nvenc` (در صورت وجود GPU؛ `-preset p5 -tune hq -rc vbr -cq 21 -b:v 0 -maxrate 6M -bufsize 12M`) یا `libx264 -preset veryfast -crf 21`، صدا `AAC 160k`.
-- در `--out` خروجی‌های موجود رد می‌شوند مگر با `--overwrite`؛ مسیر خروجی `<out>\<حرف درایو>\<مسیر نسبی>` است.
-- در حالت درجا اگر پسوند عوض شود (مثل `.aac`→`.m4a` یا `.mov`→`.mp4`)، فایل اصلی فقط بعد از موفقیت و تأیید خروجی حذف می‌شود.
-- در `cut-gaps` فقط بازه‌های تیک‌خورده (با `cut=true`؛ بازه‌های محافظت‌شده یا خیلی کوتاه قابل انتخاب نیستند) حذف می‌شوند و بقیه سکوت‌ها دست‌نخورده می‌مانند. فایل اصلی پیش از جایگزینی با نام `<نام کامل فایل>.old` (اگر موجود باشد `.old2`، `.old3`، ...) کنار گذاشته می‌شود و فایل جدید همان نام اصلی را می‌گیرد؛ فقط اگر ظرف نیاز به پسوند دیگری داشته باشد (مثل `.aac`→`.m4a` یا `.mov`/`.webm`→`.mp4`) پسوند عوض می‌شود و نام پایه حفظ می‌شود. `title` و `artist` فایل جدید برابر نام اصلی بدون پسوند تنظیم می‌شوند. اگر فایل کش اسکن نداشته باشد، کش کهنه باشد (فایل تغییر کرده)، شماره بازه نامعتبر یا غیرقابل‌حذف باشد، یا فضای دیسک/تأیید خروجی کافی نباشد، عملیات انجام نمی‌شود و فایل اصلی دست‌نخورده می‌ماند. پشتیبان `.old` بعد از موفقیت پاک نمی‌شود (فضای دیسک اضافه لازم است) و به‌عنوان فایل رسانه‌ای دوباره اسکن نمی‌شود.
+- A no-speech gap is reported/cut when its length is **≥ `--min-silence`** (default: 600 s / 10 min, inclusive). In the GUI, minutes are configured from 1 to 1440.
+- The report store is central: every cached file in `reports/cache` appears in reports; the GUI filters to the selected folder by default unless **Selected folder only** is unchecked.
+- Speech boundaries: Silero VAD with default threshold `0.5`; speech runs separated by `< 0.45 s` are merged and padded by `0.15 s`. During cutting, `--pad` (default `0.4 s`) is preserved on each side of speech; gaps touching the start/end of a file cut all the way to `0` / `duration`.
+- A gap is cuttable only if its cuttable length is `>= 0.2 s`. If `--max-gap-peak-db` is set, gaps whose peak level exceeds that threshold are marked protected and never cut (off by default).
+- Files with no detectable speech (`no_speech`) are never cut automatically.
+- Scanning auto-sizes resources by default: up to one worker per physical CPU core, capped by free RAM (reserving headroom for the OS), running at `Below Normal` priority, largest files first. VAD runs on CPU; GPU is used only for `exact` video encoding (`h264_nvenc`).
+- In `smart` mode: a few extra seconds (typically ~1 GOP ≈ 4 s per boundary in Meet recordings) may remain around speech to guarantee no speech is lost; the extra margin is printed. Direct `concat` requires temporary space roughly equal to the output file size (~1× source). If keyframes are unsuitable, half or more of planned silence would remain, or disk space is insufficient, that file automatically falls back to `exact`.
+- In `exact` mode and audio files: long silent gaps are skipped without decoding (direct `-ss`/`-t` per kept segment when segment count is reasonable and skipped silence is significant). In batch `cut` (`--workers 0` default), audio runs in parallel up to physical cores, `exact` NVENC video runs up to 2 concurrent jobs, and `smart`/`x264` stay sequential — all capped by free disk space and RAM.
+- In `exact` mode: video encodes with `h264_nvenc` (`-preset p5 -tune hq -rc vbr -cq 21 -b:v 0 -maxrate 6M -bufsize 12M`) when available, or `libx264 -preset veryfast -crf 21`; audio encodes with `AAC 160k`.
+- In `--out` mode, existing targets are skipped unless `--overwrite` is given; target path is `<out>\<drive letter>\<relative path>`.
+- In-place extension changes (e.g., `.aac` → `.m4a`, `.mov` → `.mp4`) delete the original only after the output is verified and moved into place.
+- In `cut-gaps`, only checked cuttable gaps (`cut=true`) are removed; all other silence gaps remain intact. Before replacement, the original moves to `<full filename>.old` (or `.old2`, `.old3`, …) and the new file keeps the original name (changing extension only when the container requires it, e.g., `.aac` → `.m4a`, `.mov`/`.webm` → `.mp4`). `title` and `artist` metadata are set to the original filename stem. Missing/stale cache, invalid or blocked gap numbers, insufficient disk space, or failed verification abort without altering the original. `.old` backups are never auto-deleted and are ignored on subsequent scans.
 
-## محدودیت‌ها و موارد نامعلوم
+## Limitations and Open Items
 
-- مجموعه تست خودکار در مخزن وجود ندارد؛ اعتبارسنجی فعلی بر پایه تست‌های دستی/پایلوت مستند در README است.
-- زمان اسکن به تعداد/مدت فایل‌ها و سخت‌افزار بستگی دارد و برای مجموعه‌های بزرگ ممکن است چند ساعت طول بکشد.
-- در `smart` حجم خروجی می‌تواند نزدیک به فایل اصلی باشد (سکوت تصویر ثابت بیت‌ریت کمی دارد)؛ برآورد حجم بر مبنای مدت معتبر نیست.
-- حالت `exact` برای فایل‌های بزرگ کند است (بازکدگذاری کامل ویدئو، بسیار کندتر از `smart`).
-- خروجی فایل‌های صوتی همیشه بازکدگذاری می‌شود و کپی بی‌افت صدا انجام نمی‌شود؛ حذف بازه‌های انتخابی برای MP3/AAC/M4A و سایر فرمت‌های صوتی پشتیبانی‌شده هم همین‌گونه است (برای MP3 خروجی MP3 با LAME و برای AAC/M4A خروجی m4a).
-- پنجره گرافیکی اسکن، گزارش، پخش و حذف بازه‌های انتخابی یک فایل را پوشش می‌دهد؛ برش گروهی/خودکار همه فایل‌ها و گزینه‌های پیشرفته (مثل `--out`، `--limit`، `--overwrite` یا تحمیل `--mode exact` روی ویدئو) از خط فرمان انجام می‌شود. برنامه زمان‌بندی داخلی وجود ندارد و اجرای هم‌زمان دو `scan` یا `cut` پشتیبانی نمی‌شود. حذف انتخابی در GUI بعد از موفقیت، فایل جدید را دوباره تحلیل می‌کند؛ برای فایل‌های بزرگ این مرحله ممکن است چند دقیقه طول بکشد.
-- شروع دقیق از نقطه بازه فقط با VLC (ترجیحی) یا `ffplay` کنار ffmpeg (آخرین راه) ممکن است؛ بدون VLC فایل با پخش‌کننده پیش‌فرض سیستم از ابتدا باز می‌شود و زمان شروع بازه در نوار وضعیت اعلام می‌شود تا با نوار پیشرفت به آن بروید.
-- پنجره گرافیکی به Python با PyQt5 روی سیستم کاربر وابسته است (فایل exe مستقل و بسته‌بندی‌شده نیست) و برای نمایش به `pythonw.exe` نیاز دارد (مسیرهای رایج جستجو می‌شود یا با `MEETING_SILENCE_PYTHONW` معرفی می‌شود).
+- There is no automated test suite committed in the repository; validation relies on the synthetic and real-file checks summarized in [README](../README.md).
+- Scan duration depends on total media length and hardware; large archives can take several hours on CPU.
+- In `smart` mode, output size can stay close to the source size (static silent frames use very little bitrate); duration-based size estimates do not apply.
+- `exact` mode is much slower than `smart` because it re-encodes the kept video.
+- Audio outputs are always re-encoded (no lossless stream-copy audio cutting), including selective gap removal for MP3/AAC/M4A and other supported audio formats.
+- The GUI covers scanning, reporting, playback, and single-file selective gap removal; batch cutting and advanced flags (`--out`, `--limit`, `--overwrite`, forcing `--mode exact` on video) remain CLI-only. There is no built-in scheduler, and running two `scan`/`cut` processes concurrently is unsupported. CLI console output and CSV headers remain English-only regardless of `--lang`.
+- Exact-timestamp playback requires VLC (preferred) or `ffplay` (last resort); without VLC the OS default player starts from the beginning and the status bar shows the timestamp to seek to.
+- The GUI depends on a local Python + PyQt5 installation (`MeetingSilenceTool.exe` is a lightweight native launcher, not a bundled standalone binary).

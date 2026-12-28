@@ -932,7 +932,8 @@ def run_cut_command(args) -> int:
             from st_report import generate_report
             first = all_plans[0]["entry"]
             thr = float((first.get("params") or {}).get("threshold", 0.5))
-            stats = generate_report(args.min_silence, args.pad, args.max_gap_peak_db, vad_threshold=thr)
+            stats = generate_report(args.min_silence, args.pad, args.max_gap_peak_db,
+                                    vad_threshold=thr, lang=getattr(args, "lang", "en"))
             print(f"Report rebuilt: {stats['total_files']} files remain in report.")
         except Exception as exc:  # noqa: BLE001
             print(f"[warn] could not rebuild report: {exc}")
@@ -1047,7 +1048,8 @@ def run_cut_gaps_command(args) -> int:
             print(f"[warn] could not analyze the updated file: {new_entry.get('error')}")
     try:
         from st_report import generate_report
-        stats = generate_report(args.min_silence, args.pad, args.max_gap_peak_db, thr)
+        stats = generate_report(args.min_silence, args.pad, args.max_gap_peak_db, thr,
+                                lang=getattr(args, "lang", "en"))
         print(f"Report rebuilt: {REPORTS_DIR / 'report.html'} ({stats['total_files']} files)")
     except Exception as exc:  # noqa: BLE001
         print(f"[warn] report rebuild failed: {exc}")

@@ -22,11 +22,15 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 from st_core import discover, find_bin, fmt_clock, fmt_hms, natural_key  # noqa: E402
+from st_i18n import (  # noqa: E402
+    DEFAULT_LANG, LANG_LABELS, SUPPORTED_LANGS, fmt_duration_short,
+    fmt_gap_label, is_rtl, normalize_lang, peak_level_info, t as tr_text,
+)
 
 from PyQt5.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QUrl  # noqa: E402
 from PyQt5.QtGui import QColor, QDesktopServices, QFont, QIcon  # noqa: E402
 from PyQt5.QtWidgets import (  # noqa: E402
-    QAbstractItemView, QApplication, QCheckBox, QFileDialog, QFrame, QHBoxLayout,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QSpinBox, QSplitter, QStackedWidget, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
@@ -38,18 +42,18 @@ REPORT_JSON = REPORTS_DIR / "report.json"
 REPORT_HTML = REPORTS_DIR / "report.html"
 ICON_PATH = APP_DIR / "app.ico"
 
-STATUS_LABELS = {
-    "ok": "دارای سکوت",
-    "no_silence": "بدون سکوت",
-    "no_speech": "بدون گفتار",
-}
-
 STYLE = r"""
 QWidget { font-family: "Segoe UI", "Tahoma"; font-size: 13px; color: #111827; }
 QWidget#root { background: #f3f4f6; }
 QFrame#header { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0f766e, stop:1 #134e4a); border-radius: 16px; }
 QLabel#title { color: #ffffff; font-size: 22px; font-weight: 800; background: transparent; }
 QLabel#subtitle { color: rgba(255,255,255,0.9); font-size: 12.5px; background: transparent; }
+QLabel#langLabel { color: rgba(255,255,255,0.92); font-size: 12px; background: transparent; }
+QComboBox#langCombo { background: rgba(255,255,255,0.16); color: #ffffff; border: 1px solid rgba(255,255,255,0.35); border-radius: 8px; padding: 4px 10px; min-width: 96px; }
+QComboBox#langCombo:hover { background: rgba(255,255,255,0.24); }
+QComboBox#langCombo::drop-down { border: none; width: 18px; }
+QComboBox#langCombo QAbstractItemView { background: #ffffff; color: #111827; selection-background-color: #ccfbf1; selection-color: #111827; }
+QComboBox#langCombo:disabled { color: rgba(255,255,255,0.6); }
 QFrame#card { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 14px; }
 QFrame#stat { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; }
 QLabel#statKey { color: #6b7280; font-size: 12px; }
@@ -92,26 +96,11 @@ QSplitter::handle { background: #f3f4f6; height: 8px; }
 """
 
 
-def fmt_minutes_label(seconds) -> str:
+def fmt_minutes_label(seconds, lang: str = DEFAULT_LANG) -> str:
     try:
-        s = float(seconds)
+        return fmt_gap_label(float(seconds), lang)
     except (TypeError, ValueError):
-        return "—"
-    if s >= 60 and abs(s / 60 - round(s / 60)) < 1e-6:
-        return f"{int(round(s / 60))} دقیقه"
-    return f"{s:g} ثانیه"
-
-
-def fmt_duration_short(seconds) -> str:
-    try:
-        s = float(seconds)
-    except (TypeError, ValueError):
-        return "—"
-    if s >= 3600:
-        return f"{s / 3600:.1f} ساعت"
-    if s >= 60:
-        return f"{s / 60:.1f} دقیقه"
-    return f"{s:.0f} ثانیه"
+        return tr_text("dash", lang)
 
 
 def _is_under(path: str, folder: str) -> bool:
@@ -128,20 +117,15 @@ def _is_under(path: str, folder: str) -> bool:
     return p.startswith(f.rstrip("\\/") + os.sep)
 
 
-def peak_label(peak) -> str:
-    if peak is None:
-        return "—"
-    try:
-        v = float(peak)
-    except (TypeError, ValueError):
-        return "—"
-    if v <= -55:
-        label = "ساکت"
-    elif v <= -35:
-        label = "کم‌صدا"
-    else:
-        label = "صدای بلند ⚠"
-    return f"{label} · \u200e{v:.0f} dB\u200e"
+def peak_label(peak, lang: str = DEFAULT_LANG) -> str:
+    cls, label = peak_level_info(peak, lang)
+    if not cls:
+        return label
+    warn = " ⚠" if cls == "loud" else ""
+    db = f"{float(peak):.0f} dB"
+    if is_rtl(lang):
+        return f"{label}{warn} · \u200e{db}\u200e"
+    return f"{label}{warn} · {db}"
 
 
 def _read_json(path: Path):
@@ -318,6 +302,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = QSettings("MeetingSilenceTool", "MeetingSilenceTool")
+        self.lang = normalize_lang(self.settings.value("language", DEFAULT_LANG))
         self.proc: QProcess | None = None
         self.proc_mode: str | None = None  # "scan" or "cut" while a child process runs
         self.running = False
@@ -327,7 +312,7 @@ class MainWindow(QMainWindow):
         self._paths_file: str | None = None
         self._cut_source_path: str | None = None
 
-        self.setWindowTitle("بررسی سکوت جلسات")
+        self.setWindowTitle(self._tr("app_title"))
         if ICON_PATH.is_file():
             self.setWindowIcon(QIcon(str(ICON_PATH)))
         self.setAcceptDrops(True)
@@ -341,8 +326,114 @@ class MainWindow(QMainWindow):
             self.resize(1100, 800)
 
         self._build_ui()
+        self._apply_direction()
         self._restore_settings()
         self.load_report(sync_spin=True)
+
+    def _tr(self, key: str, **kwargs) -> str:
+        return tr_text(key, self.lang, **kwargs)
+
+    def _wrap_ltr(self, text: str) -> str:
+        return ("\u200e" + text) if is_rtl(self.lang) else text
+
+    def _status_text(self, status: str) -> str:
+        if status in ("ok", "no_silence", "no_speech"):
+            return self._tr(f"status_{status}")
+        return status
+
+    def _apply_direction(self) -> None:
+        direction = Qt.RightToLeft if is_rtl(self.lang) else Qt.LeftToRight
+        app = QApplication.instance()
+        if app is not None:
+            app.setLayoutDirection(direction)
+        self.setLayoutDirection(direction)
+        # File paths and CLI output are always LTR regardless of UI language.
+        if hasattr(self, "path_edit"):
+            self.path_edit.setLayoutDirection(Qt.LeftToRight)
+            self.path_edit.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        if hasattr(self, "log"):
+            self.log.setLayoutDirection(Qt.LeftToRight)
+
+    def _on_language_changed(self, _index: int) -> None:
+        if self.running:
+            return
+        code = normalize_lang(self.lang_combo.currentData())
+        if code == self.lang:
+            return
+        self.lang = code
+        self.settings.setValue("language", code)
+        self._apply_direction()
+        self._retranslate_ui()
+
+    def _retranslate_ui(self) -> None:
+        self.setWindowTitle(self._tr("app_title"))
+        self.title_label.setText(self._tr("app_title"))
+        self.subtitle_label.setText(self._tr("app_subtitle"))
+        self.lang_label.setText(self._tr("gui_lang_label"))
+        self.folder_label.setText(self._tr("gui_folder_label"))
+        self.path_edit.setPlaceholderText(self._tr("gui_folder_placeholder"))
+        self.browse_btn.setText(self._tr("gui_browse"))
+        self.min_silence_label.setText(self._tr("gui_min_silence"))
+        self.spin_min.setSuffix(self._tr("gui_min_suffix"))
+        self.spin_min.setToolTip(self._tr("gui_min_tooltip"))
+        self.min_hint_label.setText(self._tr("gui_min_hint"))
+        self.stop_btn.setText(self._tr("gui_stop"))
+        self.start_btn.setText(self._tr("gui_start"))
+        self.tabs.setTabText(0, self._tr("gui_tab_inputs"))
+        self.tabs.setTabText(1, self._tr("gui_tab_results"))
+        self.tabs.setTabText(2, self._tr("gui_tab_log"))
+        self.select_all_btn.setText(self._tr("gui_select_all"))
+        self.select_all_btn.setToolTip(self._tr("gui_select_all_tip"))
+        self.select_none_btn.setText(self._tr("gui_select_none"))
+        self.select_none_btn.setToolTip(self._tr("gui_select_none_tip"))
+        self.input_table.setHorizontalHeaderLabels([
+            self._tr("gui_input_col_sel"), self._tr("gui_input_col_name"), self._tr("gui_input_col_sub"),
+        ])
+        self.key_files.setText(self._tr("gui_stat_files"))
+        self.key_duration.setText(self._tr("gui_stat_duration"))
+        self.key_cut.setText(self._tr("gui_stat_cut"))
+        self.key_ok.setText(self._tr("gui_stat_ok"))
+        self.folder_only_cb.setText(self._tr("gui_folder_only"))
+        self.folder_only_cb.setToolTip(self._tr("gui_folder_only_tip"))
+        self.show_all_cb.setText(self._tr("gui_show_all"))
+        self.open_report_btn.setText(self._tr("gui_open_report"))
+        self.open_dir_btn.setText(self._tr("gui_open_dir"))
+        self.files_table.setHorizontalHeaderLabels([
+            self._tr("gui_files_col_status"), self._tr("gui_files_col_name"),
+            self._tr("gui_files_col_folder"), self._tr("gui_files_col_dur"),
+            self._tr("gui_files_col_cut"), self._tr("gui_files_col_count"),
+        ])
+        self.remove_gaps_btn.setText(self._tr("gui_remove_gaps"))
+        self.remove_gaps_btn.setToolTip(self._tr("gui_remove_gaps_tip"))
+        self.gaps_table.setHorizontalHeaderLabels([
+            self._tr("gui_gaps_col_sel"), "#", self._tr("gui_gaps_col_start"),
+            self._tr("gui_gaps_col_end"), self._tr("gui_gaps_col_len"),
+            self._tr("gui_gaps_col_cut"), self._tr("gui_gaps_col_peak"),
+            self._tr("gui_gaps_col_play"),
+        ])
+        self.log_desc_label.setText(self._tr("gui_log_desc"))
+        self.log.setPlaceholderText(self._tr("gui_log_placeholder"))
+
+        folder = self.path_edit.text().strip()
+        if folder and Path(folder).is_dir():
+            files = self._populate_folder_files(folder)
+            self.status_label.setText(
+                self._tr("gui_folder_found", n=f"{len(files):,}")
+                if files else self._tr("gui_folder_empty_status")
+            )
+        else:
+            self.input_empty.setText(self._tr("gui_input_empty"))
+            self.status_label.setText(self._tr("gui_status_ready"))
+            self._update_checked_count()
+
+        if self.report is not None:
+            self._update_summary()
+            self._populate_files()
+        else:
+            self.meta_label.setText(self._tr("gui_no_report_meta"))
+            self._set_empty(self._tr("gui_no_report_empty"))
+            self.details_title.setText(self._tr("gui_details_default"))
+            self._update_gap_selection()
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -354,13 +445,29 @@ class MainWindow(QMainWindow):
 
         # Header
         header = QFrame(objectName="header")
-        hl = QVBoxLayout(header)
+        hl = QHBoxLayout(header)
         hl.setContentsMargins(22, 16, 22, 16)
-        hl.setSpacing(2)
-        hl.addWidget(QLabel("بررسی سکوت جلسات", objectName="title"))
-        hl.addWidget(QLabel(
-            "بازه‌های طولانی بدون گفتار را در ضبط جلسات پیدا می‌کند و زمان همه آن‌ها را یک‌جا ذخیره می‌کند.",
-            objectName="subtitle"))
+        hl.setSpacing(12)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        self.title_label = QLabel(self._tr("app_title"), objectName="title")
+        self.subtitle_label = QLabel(self._tr("app_subtitle"), objectName="subtitle")
+        self.subtitle_label.setWordWrap(True)
+        title_box.addWidget(self.title_label)
+        title_box.addWidget(self.subtitle_label)
+        hl.addLayout(title_box, 1)
+
+        lang_box = QHBoxLayout()
+        lang_box.setSpacing(6)
+        self.lang_label = QLabel(self._tr("gui_lang_label"), objectName="langLabel")
+        self.lang_combo = QComboBox(objectName="langCombo")
+        for code in SUPPORTED_LANGS:
+            self.lang_combo.addItem(LANG_LABELS[code], code)
+        self.lang_combo.setCurrentIndex(SUPPORTED_LANGS.index(self.lang))
+        self.lang_combo.currentIndexChanged.connect(self._on_language_changed)
+        lang_box.addWidget(self.lang_label)
+        lang_box.addWidget(self.lang_combo)
+        hl.addLayout(lang_box, 0)
         outer.addWidget(header)
 
         # Folder / options card
@@ -371,35 +478,38 @@ class MainWindow(QMainWindow):
 
         row1 = QHBoxLayout()
         row1.setSpacing(8)
-        row1.addWidget(QLabel("پوشه:"))
+        self.folder_label = QLabel(self._tr("gui_folder_label"))
+        row1.addWidget(self.folder_label)
         self.path_edit = QLineEdit()
         self.path_edit.setReadOnly(True)
         self.path_edit.setLayoutDirection(Qt.LeftToRight)
         self.path_edit.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        self.path_edit.setPlaceholderText("پوشه‌ای را انتخاب کنید…")
+        self.path_edit.setPlaceholderText(self._tr("gui_folder_placeholder"))
         self.path_edit.setCursorPosition(0)
         row1.addWidget(self.path_edit, 1)
-        self.browse_btn = QPushButton("انتخاب پوشه…")
+        self.browse_btn = QPushButton(self._tr("gui_browse"))
         self.browse_btn.clicked.connect(self.choose_folder)
         row1.addWidget(self.browse_btn)
         cl.addLayout(row1)
 
         row2 = QHBoxLayout()
         row2.setSpacing(8)
-        row2.addWidget(QLabel("حداقل طول سکوت:"))
+        self.min_silence_label = QLabel(self._tr("gui_min_silence"))
+        row2.addWidget(self.min_silence_label)
         self.spin_min = QSpinBox()
         self.spin_min.setRange(1, 1440)
         self.spin_min.setValue(10)
-        self.spin_min.setSuffix(" دقیقه")
-        self.spin_min.setToolTip("فقط بازه‌های بدون گفتار به این طول یا بیشتر گزارش می‌شوند. پیش‌فرض: ۱۰ دقیقه.")
+        self.spin_min.setSuffix(self._tr("gui_min_suffix"))
+        self.spin_min.setToolTip(self._tr("gui_min_tooltip"))
         row2.addWidget(self.spin_min)
-        row2.addWidget(QLabel("(بازه‌های مساوی یا طولانی‌تر)", objectName="muted"))
+        self.min_hint_label = QLabel(self._tr("gui_min_hint"), objectName="muted")
+        row2.addWidget(self.min_hint_label)
         row2.addStretch(1)
-        self.stop_btn = QPushButton("توقف", objectName="danger")
+        self.stop_btn = QPushButton(self._tr("gui_stop"), objectName="danger")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop_scan)
         row2.addWidget(self.stop_btn)
-        self.start_btn = QPushButton("شروع بررسی", objectName="primary")
+        self.start_btn = QPushButton(self._tr("gui_start"), objectName="primary")
         self.start_btn.clicked.connect(self.start_scan)
         row2.addWidget(self.start_btn)
         cl.addLayout(row2)
@@ -410,7 +520,7 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         cl.addWidget(self.progress)
 
-        self.status_label = QLabel("آماده — یک پوشه انتخاب کنید و «شروع بررسی» را بزنید.")
+        self.status_label = QLabel(self._tr("gui_status_ready"))
         self.status_label.setObjectName("muted")
         self.status_label.setWordWrap(True)
         cl.addWidget(self.status_label)
@@ -422,9 +532,9 @@ class MainWindow(QMainWindow):
         self.tab_inputs = self._build_input_files_tab()
         self.tab_results = self._build_results_tab()
         self.tab_log = self._build_log_tab()
-        self.tabs.addTab(self.tab_inputs, "فایل‌های قابل بررسی")
-        self.tabs.addTab(self.tab_results, "نتیجه‌ها")
-        self.tabs.addTab(self.tab_log, "گزارش اجرا")
+        self.tabs.addTab(self.tab_inputs, self._tr("gui_tab_inputs"))
+        self.tabs.addTab(self.tab_results, self._tr("gui_tab_results"))
+        self.tabs.addTab(self.tab_log, self._tr("gui_tab_log"))
 
     def _build_input_files_tab(self) -> QWidget:
         page = QWidget()
@@ -434,12 +544,12 @@ class MainWindow(QMainWindow):
 
         bar = QHBoxLayout()
         bar.setSpacing(8)
-        self.select_all_btn = QPushButton("انتخاب همه")
-        self.select_all_btn.setToolTip("تیک همه فایل‌های فهرست را می‌زند.")
+        self.select_all_btn = QPushButton(self._tr("gui_select_all"))
+        self.select_all_btn.setToolTip(self._tr("gui_select_all_tip"))
         self.select_all_btn.clicked.connect(lambda: self._set_all_checked(True))
         bar.addWidget(self.select_all_btn)
-        self.select_none_btn = QPushButton("هیچ‌کدام")
-        self.select_none_btn.setToolTip("تیک همه فایل‌ها را برمی‌دارد.")
+        self.select_none_btn = QPushButton(self._tr("gui_select_none"))
+        self.select_none_btn.setToolTip(self._tr("gui_select_none_tip"))
         self.select_none_btn.clicked.connect(lambda: self._set_all_checked(False))
         self.select_all_btn.setEnabled(False)
         self.select_none_btn.setEnabled(False)
@@ -450,16 +560,14 @@ class MainWindow(QMainWindow):
         lay.addLayout(bar)
 
         self.input_stack = QStackedWidget()
-        self.input_empty = QLabel(
-            "هنوز پوشه‌ای انتخاب نشده است.\n"
-            "با دکمه «انتخاب پوشه…» پوشه ضبط‌ها را انتخاب کنید (یا داخل پنجره بکشید و رها کنید) "
-            "تا فایل‌های قابل‌بررسی آن با مربع انتخاب نمایش داده شوند.",
-            objectName="emptyState")
+        self.input_empty = QLabel(self._tr("gui_input_empty"), objectName="emptyState")
         self.input_empty.setAlignment(Qt.AlignCenter)
         self.input_empty.setWordWrap(True)
         self.input_stack.addWidget(self.input_empty)
 
-        self.input_table = self._make_table(["انتخاب", "نام فایل", "زیرپوشه"])
+        self.input_table = self._make_table([
+            self._tr("gui_input_col_sel"), self._tr("gui_input_col_name"), self._tr("gui_input_col_sub"),
+        ])
         ih = self.input_table.horizontalHeader()
         ih.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         ih.setSectionResizeMode(1, QHeaderView.Stretch)
@@ -470,15 +578,16 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.input_stack, 1)
         return page
 
-    def _stat_card(self, key: str) -> tuple[QFrame, QLabel]:
+    def _stat_card(self, key: str) -> tuple[QFrame, QLabel, QLabel]:
         frame = QFrame(objectName="stat")
         lay = QVBoxLayout(frame)
         lay.setContentsMargins(14, 10, 14, 10)
         lay.setSpacing(2)
-        lay.addWidget(QLabel(key, objectName="statKey"))
+        key_lbl = QLabel(key, objectName="statKey")
+        lay.addWidget(key_lbl)
         val = QLabel("—", objectName="statVal")
         lay.addWidget(val)
-        return frame, val
+        return frame, key_lbl, val
 
     def _make_table(self, headers: list[str]) -> QTableWidget:
         t = QTableWidget(0, len(headers))
@@ -501,13 +610,12 @@ class MainWindow(QMainWindow):
 
         stats = QHBoxLayout()
         stats.setSpacing(10)
-        self.stat_files, self.val_files = self._stat_card("فایل‌های بررسی‌شده")
-        self.stat_duration, self.val_duration = self._stat_card("مدت کل")
-        self.stat_cut, self.val_cut = self._stat_card("سکوت قابل حذف")
-        self.stat_ok, self.val_ok = self._stat_card("فایل‌های دارای سکوت")
-        for pair in ((self.stat_files, self.val_files), (self.stat_duration, self.val_duration),
-                     (self.stat_cut, self.val_cut), (self.stat_ok, self.val_ok)):
-            stats.addWidget(pair[0], 1)
+        self.stat_files, self.key_files, self.val_files = self._stat_card(self._tr("gui_stat_files"))
+        self.stat_duration, self.key_duration, self.val_duration = self._stat_card(self._tr("gui_stat_duration"))
+        self.stat_cut, self.key_cut, self.val_cut = self._stat_card(self._tr("gui_stat_cut"))
+        self.stat_ok, self.key_ok, self.val_ok = self._stat_card(self._tr("gui_stat_ok"))
+        for frame in (self.stat_files, self.stat_duration, self.stat_cut, self.stat_ok):
+            stats.addWidget(frame, 1)
         lay.addLayout(stats)
 
         self.meta_label = QLabel("", objectName="muted")
@@ -516,20 +624,20 @@ class MainWindow(QMainWindow):
 
         filter_row = QHBoxLayout()
         filter_row.setSpacing(10)
-        self.folder_only_cb = QCheckBox("فقط پوشه انتخاب‌شده")
+        self.folder_only_cb = QCheckBox(self._tr("gui_folder_only"))
         self.folder_only_cb.setChecked(True)
-        self.folder_only_cb.setToolTip("فقط فایل‌های زیر پوشه انتخاب‌شده نمایش داده می‌شوند.")
+        self.folder_only_cb.setToolTip(self._tr("gui_folder_only_tip"))
         self.folder_only_cb.toggled.connect(self._on_filter_changed)
         filter_row.addWidget(self.folder_only_cb)
-        self.show_all_cb = QCheckBox("نمایش فایل‌های بدون سکوت هم")
+        self.show_all_cb = QCheckBox(self._tr("gui_show_all"))
         self.show_all_cb.toggled.connect(self._populate_files)
         filter_row.addWidget(self.show_all_cb)
         filter_row.addStretch(1)
-        self.open_report_btn = QPushButton("گزارش کامل (HTML)")
+        self.open_report_btn = QPushButton(self._tr("gui_open_report"))
         self.open_report_btn.setToolTip(str(REPORT_HTML))
         self.open_report_btn.clicked.connect(self.open_report)
         filter_row.addWidget(self.open_report_btn)
-        self.open_dir_btn = QPushButton("پوشه گزارش‌ها")
+        self.open_dir_btn = QPushButton(self._tr("gui_open_dir"))
         self.open_dir_btn.setToolTip(str(REPORTS_DIR))
         self.open_dir_btn.clicked.connect(self.open_reports_dir)
         filter_row.addWidget(self.open_dir_btn)
@@ -544,8 +652,11 @@ class MainWindow(QMainWindow):
         splitter = QSplitter(Qt.Vertical)
         splitter.setChildrenCollapsible(False)
 
-        self.files_table = self._make_table(
-            ["وضعیت", "نام فایل", "پوشه", "مدت", "سکوت قابل حذف", "تعداد بازه‌ها"])
+        self.files_table = self._make_table([
+            self._tr("gui_files_col_status"), self._tr("gui_files_col_name"),
+            self._tr("gui_files_col_folder"), self._tr("gui_files_col_dur"),
+            self._tr("gui_files_col_cut"), self._tr("gui_files_col_count"),
+        ])
         self.files_table.itemSelectionChanged.connect(self._show_selected_gaps)
         hh = self.files_table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
@@ -561,15 +672,13 @@ class MainWindow(QMainWindow):
         dl = QVBoxLayout(detail)
         dl.setContentsMargins(0, 6, 0, 0)
         dl.setSpacing(6)
-        self.details_title = QLabel("بازه‌های سکوت فایل انتخاب‌شده", objectName="sectionTitle")
+        self.details_title = QLabel(self._tr("gui_details_default"), objectName="sectionTitle")
         dl.addWidget(self.details_title)
         gap_bar = QHBoxLayout()
         gap_bar.setSpacing(8)
-        self.remove_gaps_btn = QPushButton("حذف بازه‌های انتخاب‌شده")
+        self.remove_gaps_btn = QPushButton(self._tr("gui_remove_gaps"))
         self.remove_gaps_btn.setObjectName("danger")
-        self.remove_gaps_btn.setToolTip(
-            "بازه‌های تیک‌خورده از فایل انتخاب‌شده حذف می‌شوند؛ فایل فعلی دست‌نخورده با پسوند .old "
-            "در همان پوشه نگه داشته می‌شود و فایل جدید با همان نام و title/artist مناسب ساخته می‌شود.")
+        self.remove_gaps_btn.setToolTip(self._tr("gui_remove_gaps_tip"))
         self.remove_gaps_btn.setEnabled(False)
         self.remove_gaps_btn.clicked.connect(self.remove_selected_gaps)
         gap_bar.addWidget(self.remove_gaps_btn)
@@ -577,8 +686,12 @@ class MainWindow(QMainWindow):
         gap_bar.addWidget(self.gap_sel_label)
         gap_bar.addStretch(1)
         dl.addLayout(gap_bar)
-        self.gaps_table = self._make_table(
-            ["انتخاب", "#", "شروع", "پایان", "مدت سکوت", "بازه حذف", "اوج صدا", "پخش"])
+        self.gaps_table = self._make_table([
+            self._tr("gui_gaps_col_sel"), "#", self._tr("gui_gaps_col_start"),
+            self._tr("gui_gaps_col_end"), self._tr("gui_gaps_col_len"),
+            self._tr("gui_gaps_col_cut"), self._tr("gui_gaps_col_peak"),
+            self._tr("gui_gaps_col_play"),
+        ])
         gh = self.gaps_table.horizontalHeader()
         for c in (0, 1, 2, 3, 4, 6):
             gh.setSectionResizeMode(c, QHeaderView.ResizeToContents)
@@ -602,13 +715,14 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(page)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(6)
-        lay.addWidget(QLabel(
-            "خروجی خط فرمان هنگام بررسی (برای عیب‌یابی یا دیدن جزئیات بیشتر):", objectName="muted"))
+        self.log_desc_label = QLabel(self._tr("gui_log_desc"), objectName="muted")
+        lay.addWidget(self.log_desc_label)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
+        self.log.setLayoutDirection(Qt.LeftToRight)
         self.log.setMaximumBlockCount(5000)
         self.log.setFont(QFont("Consolas", 10))
-        self.log.setPlaceholderText("هنوز بررسی‌ای در این پنجره اجرا نشده است.")
+        self.log.setPlaceholderText(self._tr("gui_log_placeholder"))
         lay.addWidget(self.log, 1)
         return page
 
@@ -640,10 +754,9 @@ class MainWindow(QMainWindow):
         self.path_edit.setToolTip(folder)
         files = self._populate_folder_files(folder)
         if files:
-            self.status_label.setText(
-                f"{len(files):,} فایل قابل بررسی در این پوشه پیدا شد؛ فایل‌های موردنظر را تیک بزنید و «شروع بررسی» را بزنید.")
+            self.status_label.setText(self._tr("gui_folder_found", n=f"{len(files):,}"))
         else:
-            self.status_label.setText("در پوشه انتخاب‌شده فایل صوتی یا ویدئویی قابل‌بررسی پیدا نشد.")
+            self.status_label.setText(self._tr("gui_folder_empty_status"))
         if self.report is not None:
             self._update_summary()
             self._populate_files()
@@ -656,9 +769,7 @@ class MainWindow(QMainWindow):
         except Exception:
             files = []
         if not files:
-            self.input_empty.setText(
-                "در این پوشه فایل صوتی یا ویدئویی قابل‌بررسی پیدا نشد.\n"
-                "پوشه دیگری انتخاب کنید.")
+            self.input_empty.setText(self._tr("gui_input_no_media"))
             self.input_stack.setCurrentIndex(0)
             self.input_table.blockSignals(False)
             self._update_checked_count()
@@ -673,7 +784,7 @@ class MainWindow(QMainWindow):
             chk.setToolTip(full)
             self.input_table.setItem(r, 0, chk)
 
-            name_item = QTableWidgetItem("\u200e" + os.path.basename(full))
+            name_item = QTableWidgetItem(self._wrap_ltr(os.path.basename(full)))
             name_item.setToolTip(full)
             fnt = name_item.font()
             fnt.setBold(True)
@@ -681,7 +792,7 @@ class MainWindow(QMainWindow):
             self.input_table.setItem(r, 1, name_item)
 
             rel_dir = os.path.dirname(os.path.relpath(full, folder))
-            sub_item = QTableWidgetItem("\u200e" + (rel_dir if rel_dir else "—"))
+            sub_item = QTableWidgetItem(self._wrap_ltr(rel_dir) if rel_dir else "—")
             sub_item.setToolTip(full)
             sub_item.setForeground(QColor("#4b5563"))
             self.input_table.setItem(r, 2, sub_item)
@@ -720,7 +831,8 @@ class MainWindow(QMainWindow):
         total = self.input_table.rowCount()
         checked = len(self._checked_files()) if total else 0
         if total:
-            self.checked_count_label.setText(f"{checked:,} از {total:,} فایل انتخاب شده")
+            self.checked_count_label.setText(
+                self._tr("gui_checked_count", checked=f"{checked:,}", total=f"{total:,}"))
         else:
             self.checked_count_label.setText("")
         can_edit = total > 0 and not self.running
@@ -737,7 +849,7 @@ class MainWindow(QMainWindow):
                     start = cand
                     break
         folder = QFileDialog.getExistingDirectory(
-            self, "انتخاب پوشه", start, QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks)
+            self, self._tr("gui_dialog_folder"), start, QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks)
         if folder:
             self._set_folder(folder)
             self._save_settings()
@@ -750,11 +862,11 @@ class MainWindow(QMainWindow):
         if self.report is None:
             for val in (self.val_files, self.val_duration, self.val_cut, self.val_ok):
                 val.setText("—")
-            self.meta_label.setText("هنوز گزارشی ذخیره نشده است.")
+            self.meta_label.setText(self._tr("gui_no_report_meta"))
             self.files_table.setRowCount(0)
             self.gaps_table.setRowCount(0)
             self._update_gap_selection()
-            self._set_empty("هنوز گزارشی ثبت نشده است.\nیک پوشه انتخاب کنید و «شروع بررسی» را بزنید.")
+            self._set_empty(self._tr("gui_no_report_empty"))
             self._refresh_report_buttons()
             return
 
@@ -809,18 +921,21 @@ class MainWindow(QMainWindow):
             files_ok = int(summary.get("files_ok", 0) or 0)
             error_count = int(summary.get("errors", 0) or 0)
         self.val_files.setText(f"{total_files:,}")
-        self.val_duration.setText(fmt_duration_short(total_duration))
-        self.val_cut.setText(fmt_duration_short(total_cut))
+        self.val_duration.setText(fmt_duration_short(total_duration, self.lang))
+        self.val_cut.setText(fmt_duration_short(total_cut, self.lang))
         self.val_ok.setText(f"{files_ok:,}")
         generated_at = self.report.get("generated_at", "—")
-        meta = (f"آخرین به‌روزرسانی گزارش: \u200e{generated_at}\u200e"
-                f"  ·  حداقل سکوت گزارش: {fmt_minutes_label(params.get('min_silence', 600))}")
+        meta = self._tr(
+            "gui_meta_line",
+            generated_at=generated_at,
+            min_label=fmt_minutes_label(params.get("min_silence", 600), self.lang),
+        )
         if self._folder_filter_active():
-            meta += "  ·  نمایش فایل‌های پوشه انتخاب‌شده"
+            meta += self._tr("gui_meta_folder")
         if error_count:
-            meta += f"  ·  {error_count} فایل تحلیل نشد (جزئیات در گزارش HTML)"
+            meta += self._tr("gui_meta_errors", n=error_count)
         else:
-            meta += "  ·  بدون خطا"
+            meta += self._tr("gui_meta_no_errors")
         self.meta_label.setText(meta)
 
     def _set_empty(self, text: str) -> None:
@@ -835,7 +950,7 @@ class MainWindow(QMainWindow):
         show_all = self.show_all_cb.isChecked()
         rows = files if show_all else [f for f in files if f.get("status") == "ok"]
         params = self.report.get("params") or {}
-        min_label = fmt_minutes_label(params.get("min_silence", 600))
+        min_label = fmt_minutes_label(params.get("min_silence", 600), self.lang)
 
         self.files_table.blockSignals(True)
         self.files_table.setRowCount(0)
@@ -844,7 +959,7 @@ class MainWindow(QMainWindow):
 
         for r, f in enumerate(rows):
             status = str(f.get("status", ""))
-            status_item = QTableWidgetItem(STATUS_LABELS.get(status, status))
+            status_item = QTableWidgetItem(self._status_text(status))
             status_item.setTextAlignment(Qt.AlignCenter)
             if status == "ok":
                 status_item.setForeground(QColor("#15803d"))
@@ -860,14 +975,14 @@ class MainWindow(QMainWindow):
 
             full_path = str(f.get("path", ""))
             name = os.path.basename(full_path) or str(f.get("relpath") or full_path)
-            name_item = QTableWidgetItem("\u200e" + name)
+            name_item = QTableWidgetItem(self._wrap_ltr(name))
             name_item.setToolTip(full_path)
             fnt = name_item.font()
             fnt.setBold(True)
             name_item.setFont(fnt)
             self.files_table.setItem(r, 1, name_item)
 
-            folder_item = QTableWidgetItem("\u200e" + str(f.get("root", "")))
+            folder_item = QTableWidgetItem(self._wrap_ltr(str(f.get("root", ""))))
             folder_item.setToolTip(full_path)
             folder_item.setForeground(QColor("#4b5563"))
             self.files_table.setItem(r, 2, folder_item)
@@ -894,18 +1009,14 @@ class MainWindow(QMainWindow):
             self._update_gap_selection()
             if not files:
                 if self._folder_filter_active():
-                    self._set_empty(
-                        "در گزارش فعلی فایلی از این پوشه نیست.\n"
-                        "برای بررسی این پوشه «شروع بررسی» را بزنید؛ یا تیک «فقط پوشه انتخاب‌شده» را بردارید.")
+                    self._set_empty(self._tr("gui_empty_no_folder_files"))
                 else:
-                    self._set_empty("گزارشی برای نمایش نیست.\nیک پوشه انتخاب کنید و «شروع بررسی» را بزنید.")
+                    self._set_empty(self._tr("gui_empty_no_report"))
             elif not show_all:
-                scope = "در این پوشه " if self._folder_filter_active() else ""
-                self._set_empty(
-                    f"هیچ فایلی {scope}با سکوت {min_label} یا بیشتر پیدا نشد.\n"
-                    "برای دیدن فایل‌های بررسی‌شده، تیک «نمایش فایل‌های بدون سکوت هم» را بزنید.")
+                key = "gui_empty_no_silence_scope_folder" if self._folder_filter_active() else "gui_empty_no_silence_scope_all"
+                self._set_empty(self._tr(key, min_label=min_label))
             else:
-                self._set_empty("فایلی در گزارش نیست.")
+                self._set_empty(self._tr("gui_empty_none"))
             return
 
         self.stack.setCurrentIndex(1)
@@ -915,7 +1026,7 @@ class MainWindow(QMainWindow):
     def _show_selected_gaps(self) -> None:
         row = self.files_table.currentRow()
         if row < 0 or self.report is None:
-            self.details_title.setText("بازه‌های سکوت فایل انتخاب‌شده")
+            self.details_title.setText(self._tr("gui_details_default"))
             self.gaps_table.setRowCount(0)
             self._update_gap_selection()
             return
@@ -929,16 +1040,16 @@ class MainWindow(QMainWindow):
         status = f.get("status")
         if not notes:
             if status == "no_speech":
-                self.details_title.setText("در کل این فایل گفتار قابل‌تشخیصی پیدا نشد؛ برش داده نمی‌شود.")
+                self.details_title.setText(self._tr("gui_details_no_speech"))
             else:
-                self.details_title.setText("این فایل هیچ بازه بدون گفتارِ قابل‌گزارشی ندارد.")
+                self.details_title.setText(self._tr("gui_details_no_gaps"))
             self.gaps_table.setRowCount(0)
             self._update_gap_selection()
             return
 
         full_path = str(f.get("path", ""))
         name = os.path.basename(full_path)
-        self.details_title.setText(f"بازه‌های سکوت «\u200e{name}\u200e»")
+        self.details_title.setText(self._tr("gui_details_file", name=name))
         self.gaps_table.blockSignals(True)
         self.gaps_table.setRowCount(len(notes))
         for j, n in enumerate(notes, 1):
@@ -949,12 +1060,16 @@ class MainWindow(QMainWindow):
             if can_cut:
                 chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 chk.setCheckState(Qt.Unchecked)
-                chk.setToolTip(
-                    f"حذف این بازه ({fmt_hms(float(n.get('cut_length', n.get('length', 0.0)) or 0.0))})")
+                chk.setToolTip(self._tr(
+                    "gui_gap_tip_cut",
+                    dur=fmt_hms(float(n.get("cut_length", n.get("length", 0.0)) or 0.0)),
+                ))
             else:
                 chk.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                chk.setToolTip("این بازه قابل حذف نیست"
-                               + (" (محافظت‌شده: صدای بلند)" if n.get("protected") else ""))
+                chk.setToolTip(
+                    self._tr("gui_gap_tip_blocked")
+                    + (self._tr("gui_gap_tip_protected") if n.get("protected") else "")
+                )
             chk.setData(Qt.UserRole, j)
             chk.setData(Qt.UserRole + 1, float(n.get("cut_length", 0.0) or 0.0))
             self.gaps_table.setItem(table_row, 0, chk)
@@ -965,14 +1080,15 @@ class MainWindow(QMainWindow):
                 fmt_clock(float(n.get("end", 0.0))),
                 fmt_hms(float(n.get("length", 0.0))),
                 "",
-                peak_label(n.get("peak_db")),
+                peak_label(n.get("peak_db"), self.lang),
             ]
             if n.get("cut"):
                 cut_start = fmt_clock(float(n.get("cut_start", 0.0)))
                 cut_end = fmt_clock(float(n.get("cut_end", 0.0)))
-                vals[4] = f"\u200e{cut_start} – {cut_end}\u200e"
+                range_txt = f"{cut_start} – {cut_end}"
+                vals[4] = f"\u200e{range_txt}\u200e" if is_rtl(self.lang) else range_txt
             elif n.get("protected"):
-                vals[4] = "محافظت‌شده (صدای بلند)"
+                vals[4] = self._tr("protected_loud")
             else:
                 vals[4] = "—"
             for c, text in enumerate(vals, start=1):
@@ -995,10 +1111,10 @@ class MainWindow(QMainWindow):
             hl = QHBoxLayout(holder)
             hl.setContentsMargins(4, 2, 4, 2)
             hl.setSpacing(0)
-            btn = QPushButton("▶ پخش")
+            btn = QPushButton(self._tr("gui_play_btn"))
             btn.setObjectName("playBtn")
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setToolTip(f"پخش فایل از شروع این بازه ({fmt_clock(start_s)})")
+            btn.setToolTip(self._tr("gui_play_tip", time=fmt_clock(start_s)))
             btn.clicked.connect(
                 lambda _checked=False, p=full_path, s=start_s: self.play_gap(p, s))
             hl.addWidget(btn, 0, Qt.AlignCenter)
@@ -1034,10 +1150,10 @@ class MainWindow(QMainWindow):
     def _update_gap_selection(self) -> None:
         picks = self._selected_gap_rows()
         if picks:
-            self.gap_sel_label.setText(
-                f"{len(picks)} بازه انتخاب شده · {fmt_hms(self._selected_gap_cut_seconds())}")
+            self.gap_sel_label.setText(self._tr(
+                "gui_gap_sel_count", n=len(picks), dur=fmt_hms(self._selected_gap_cut_seconds())))
         elif self.gaps_table.rowCount() > 0:
-            self.gap_sel_label.setText("برای حذف، بازه‌های موردنظر را تیک بزنید.")
+            self.gap_sel_label.setText(self._tr("gui_gap_sel_hint"))
         else:
             self.gap_sel_label.setText("")
         self.remove_gaps_btn.setEnabled(bool(picks) and not self.running)
@@ -1068,8 +1184,7 @@ class MainWindow(QMainWindow):
         picks = self._selected_gap_rows()
         if not picks:
             QMessageBox.warning(
-                self, "بازه‌ای انتخاب نشده",
-                "هیچ بازه‌ای تیک نخورده است. بازه‌هایی که می‌خواهید حذف شوند را تیک بزنید.")
+                self, self._tr("dlg_no_gap_title"), self._tr("dlg_no_gap_body"))
             return
         f = self._current_gap_file()
         if f is None:
@@ -1077,14 +1192,13 @@ class MainWindow(QMainWindow):
         path = str(f.get("path", ""))
         if not path or not Path(path).is_file():
             QMessageBox.warning(
-                self, "فایل پیدا نشد",
-                f"فایل برای حذف پیدا نشد (شاید جابه‌جا یا حذف شده است):\n{path}")
+                self, self._tr("dlg_file_missing_title"),
+                self._tr("dlg_file_missing_cut", path=path))
             return
         notes = list(f.get("notes") or [])
         if any(i < 1 or i > len(notes) or not notes[i - 1].get("cut") for i in picks):
             QMessageBox.warning(
-                self, "بازه نامعتبر",
-                "فهرست بازه‌ها با گزارش فعلی هم‌خوانی ندارد؛ گزارش را دوباره بارگذاری کنید.")
+                self, self._tr("dlg_invalid_gap_title"), self._tr("dlg_invalid_gap_body"))
             return
         total_cut = sum(
             float(notes[i - 1].get("cut_length", notes[i - 1].get("length", 0.0)) or 0.0)
@@ -1092,16 +1206,13 @@ class MainWindow(QMainWindow):
         name = os.path.basename(path)
         stem = Path(path).stem
         old_preview = os.path.basename(path + ".old")
-        text = (
-            f"{len(picks)} بازه انتخاب‌شده (مجموع {fmt_hms(total_cut)}) از فایل «{name}» حذف می‌شود.\n\n"
-            f"• فایل فعلی دست‌نخورده به «{old_preview}» تغییر نام می‌یابد "
-            "(اگر از قبل باشد، شماره می‌خورد: .old2 و ...).\n"
-            f"• فایل جدید با همان نام «{name}» ساخته می‌شود و title و artist آن «{stem}» تنظیم می‌شود.\n"
-            "• بعد از حذف، فایل جدید دوباره بررسی می‌شود تا بازه‌های باقی‌مانده به‌روز شوند.\n\n"
-            "ادامه می‌دهید؟"
+        text = self._tr(
+            "dlg_confirm_cut_body",
+            n=len(picks), dur=fmt_hms(total_cut), name=name,
+            old_name=old_preview, stem=stem,
         )
         ans = QMessageBox.question(
-            self, "حذف بازه‌های انتخاب‌شده", text,
+            self, self._tr("dlg_confirm_cut_title"), text,
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if ans != QMessageBox.Yes:
             return
@@ -1117,6 +1228,7 @@ class MainWindow(QMainWindow):
             "--gaps", ",".join(str(i) for i in picks),
             "--min-silence", f"{min_s:g}",
             "--pad", f"{pad:g}",
+            "--lang", self.lang,
         ]
         max_peak = params.get("max_gap_peak_db")
         if max_peak is not None:
@@ -1146,8 +1258,7 @@ class MainWindow(QMainWindow):
         self._cut_source_path = path
         self._set_running(True)
         self.progress.setRange(0, 0)
-        self.status_label.setText(
-            f"در حال حذف {len(picks)} بازه از «{name}»… (فایل فعلی با پسوند .old نگه داشته می‌شود)")
+        self.status_label.setText(self._tr("status_cutting", n=len(picks), name=name))
         self.proc.start(sys.executable, cmd_args)
 
     # ------------------------------------------------------------- scanning
@@ -1169,22 +1280,21 @@ class MainWindow(QMainWindow):
             return
         folder = self.path_edit.text().strip()
         if not folder or not Path(folder).is_dir():
-            QMessageBox.warning(self, "پوشه نامعتبر", "ابتدا یک پوشه معتبر انتخاب کنید.")
+            QMessageBox.warning(self, self._tr("dlg_bad_folder_title"), self._tr("dlg_bad_folder_body"))
             return
         total_files = self.input_table.rowCount()
         if total_files == 0:
-            QMessageBox.warning(
-                self, "فایلی نیست", "در پوشه انتخاب‌شده فایل صوتی یا ویدئویی قابل‌بررسی پیدا نشد.")
+            QMessageBox.warning(self, self._tr("dlg_no_files_title"), self._tr("dlg_no_files_body"))
             return
         selected = self._checked_files()
         if not selected:
-            QMessageBox.warning(
-                self, "فایلی انتخاب نشده",
-                "هیچ فایلی تیک نخورده است. حداقل یک فایل را انتخاب کنید یا «انتخاب همه» را بزنید.")
+            QMessageBox.warning(self, self._tr("dlg_no_sel_title"), self._tr("dlg_no_sel_body"))
             self.tabs.setCurrentWidget(self.tab_inputs)
             return
         if not SCRIPT.is_file():
-            QMessageBox.critical(self, "فایل پیدا نشد", f"فایل برنامه پیدا نشد:\n{SCRIPT}")
+            QMessageBox.critical(
+                self, self._tr("dlg_script_missing_title"),
+                self._tr("dlg_script_missing_body", path=SCRIPT))
             return
 
         self._save_settings()
@@ -1195,12 +1305,14 @@ class MainWindow(QMainWindow):
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write("\n".join(selected) + "\n")
         except OSError as exc:
-            QMessageBox.critical(self, "خطا", f"نوشتن فهرست فایل‌ها ممکن نشد:\n{exc}")
+            QMessageBox.critical(
+                self, self._tr("dlg_temp_err_title"), self._tr("dlg_temp_err_body", err=exc))
             return
         self._paths_file = paths_file
         args = [
             "-u", str(SCRIPT), "scan",
             "--min-silence", f"{minutes}m",
+            "--lang", self.lang,
             "--paths-file", paths_file,
         ]
         self.out_buf = ""
@@ -1226,13 +1338,14 @@ class MainWindow(QMainWindow):
 
         self._set_running(True)
         self.progress.setRange(0, 0)
-        self.status_label.setText("در حال جستجوی فایل‌های رسانه‌ای در پوشه…")
+        self.status_label.setText(self._tr("status_scanning_search"))
         self.proc.start(sys.executable, args)
 
     def _set_running(self, running: bool) -> None:
         self.running = running
         self.browse_btn.setEnabled(not running)
         self.spin_min.setEnabled(not running)
+        self.lang_combo.setEnabled(not running)
         self.start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         self._update_checked_count()
@@ -1256,11 +1369,11 @@ class MainWindow(QMainWindow):
             i, n = int(m.group(1)), int(m.group(2))
             self.progress.setRange(0, n)
             self.progress.setValue(i)
-            self.status_label.setText(f"در حال بررسی فایل‌ها: {i} از {n} انجام شد…")
+            self.status_label.setText(self._tr("status_progress", i=i, n=n))
             return
         m = re.match(r"^Discovered (\d+) media files", line)
         if m:
-            self.status_label.setText(f"{int(m.group(1))} فایل رسانه‌ای پیدا شد؛ در حال آماده‌سازی…")
+            self.status_label.setText(self._tr("status_discovered", n=int(m.group(1))))
             return
         m = re.match(r"^Already analyzed: (\d+) \| To analyze: (\d+)(?: \| workers: (\d+))?", line)
         if m:
@@ -1269,24 +1382,24 @@ class MainWindow(QMainWindow):
             if pending > 0:
                 self.progress.setRange(0, pending)
                 self.progress.setValue(0)
-                w_txt = f" با {workers} پردازش موازی" if workers else ""
-                self.status_label.setText(
-                    f"در حال بررسی {pending} فایل{w_txt}… ({cached} فایل قبلاً تحلیل شده)")
+                w_txt = self._tr("status_workers_txt", w=workers) if workers else ""
+                self.status_label.setText(self._tr(
+                    "status_pending", pending=pending, w_txt=w_txt, cached=cached))
             else:
                 self.progress.setRange(0, 1)
                 self.progress.setValue(1)
-                self.status_label.setText("همه فایل‌ها قبلاً تحلیل شده‌اند؛ در حال ساخت گزارش…")
+                self.status_label.setText(self._tr("status_all_cached"))
             return
         if line.startswith("Analysis done"):
             self.progress.setRange(0, 1)
             self.progress.setValue(1)
-            self.status_label.setText("تحلیل تمام شد؛ در حال ساخت گزارش…")
+            self.status_label.setText(self._tr("status_analysis_done"))
             return
         if self.proc_mode == "cut":
             if line.startswith("Re-analyzing updated file"):
-                self.status_label.setText("حذف انجام شد؛ در حال تحلیل دوباره فایل جدید…")
+                self.status_label.setText(self._tr("status_cut_reanalyze"))
             elif line.startswith("Updated analysis saved"):
-                self.status_label.setText("تحلیل فایل جدید ذخیره شد؛ در حال ساخت گزارش…")
+                self.status_label.setText(self._tr("status_cut_saved"))
 
     def _on_proc_error(self, err) -> None:
         if err == QProcess.FailedToStart:
@@ -1297,7 +1410,7 @@ class MainWindow(QMainWindow):
             self.stop_btn.setEnabled(False)
             self.progress.setRange(0, 1)
             self.progress.setValue(0)
-            self.status_label.setText("اجرای برنامه ممکن نشد (خطا در شروع پردازش پایتون).")
+            self.status_label.setText(self._tr("status_start_failed"))
             if self.proc is not None:
                 self.proc.deleteLater()
                 self.proc = None
@@ -1308,9 +1421,9 @@ class MainWindow(QMainWindow):
         self.cancelling = True
         self.stop_btn.setEnabled(False)
         if self.proc_mode == "cut":
-            self.status_label.setText("در حال توقف حذف… فایل اصلی دست‌نخورده می‌ماند.")
+            self.status_label.setText(self._tr("status_stopping_cut"))
         else:
-            self.status_label.setText("در حال توقف… فایل‌های تکمیل‌شده ذخیره می‌شوند.")
+            self.status_label.setText(self._tr("status_stopping_scan"))
         pid = int(self.proc.processId())
         if pid > 0:
             try:
@@ -1332,7 +1445,8 @@ class MainWindow(QMainWindow):
             env["PYTHONIOENCODING"] = "utf-8"
             subprocess.run(
                 [sys.executable, "-u", str(SCRIPT), "report",
-                 "--min-silence", f"{int(self.spin_min.value())}m"],
+                 "--min-silence", f"{int(self.spin_min.value())}m",
+                 "--lang", self.lang],
                 cwd=str(APP_DIR), env=env,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -1357,8 +1471,7 @@ class MainWindow(QMainWindow):
             self.load_report()
             self.progress.setRange(0, 1)
             self.progress.setValue(0)
-            self.status_label.setText(
-                "بررسی متوقف شد. فایل‌های تکمیل‌شده در گزارش ذخیره شده‌اند؛ با شروع دوباره از همان‌جا ادامه می‌دهد.")
+            self.status_label.setText(self._tr("status_scan_cancelled"))
             self.tabs.setCurrentWidget(self.tab_results)
         else:
             self.load_report()
@@ -1367,16 +1480,19 @@ class MainWindow(QMainWindow):
                 self.progress.setValue(1)
                 s = (self.report or {}).get("summary") or {}
                 p = (self.report or {}).get("params") or {}
-                msg = (f"تمام شد: {int(s.get('total_files', 0))} فایل در گزارش بررسی شد؛ "
-                       f"{int(s.get('files_ok', 0))} فایل دارای سکوت {fmt_minutes_label(p.get('min_silence', 600))} یا بیشتر.")
+                msg = self._tr(
+                    "status_scan_done",
+                    total=int(s.get("total_files", 0)),
+                    ok=int(s.get("files_ok", 0)),
+                    min_label=fmt_minutes_label(p.get("min_silence", 600), self.lang),
+                )
                 errs = int(s.get("errors", 0) or 0)
                 if errs:
-                    msg += f" ({errs} فایل تحلیل نشد؛ جزئیات در گزارش HTML)"
+                    msg += self._tr("status_scan_done_errs", n=errs)
                 self.status_label.setText(msg)
                 self.tabs.setCurrentWidget(self.tab_results)
             else:
-                self.status_label.setText(
-                    f"بررسی با خطا تمام شد (کد خروج {exit_code}). جزئیات را در تب «گزارش اجرا» ببینید.")
+                self.status_label.setText(self._tr("status_scan_failed", code=exit_code))
                 self.tabs.setCurrentWidget(self.tab_log)
         self._save_settings()
         if self.proc is not None:
@@ -1425,23 +1541,19 @@ class MainWindow(QMainWindow):
             self.progress.setRange(0, 1)
             self.progress.setValue(1)
             name = os.path.basename(target or src)
-            msg = (f"حذف انجام شد: «{name}» کوتاه شد؛ نسخه قبلی با پسوند .old در همان پوشه نگه داشته شد "
-                   "و title و artist فایل جدید تنظیم شد.")
+            msg = self._tr("status_cut_done", name=name)
             if target and not selected:
-                msg += " (فایل در گزارش فعلی نیامد؛ یک بار دیگر «شروع بررسی» را بزنید.)"
+                msg += self._tr("status_cut_done_missing")
             self.status_label.setText(msg)
         else:
             self.progress.setRange(0, 1)
             self.progress.setValue(0)
             if cancelled:
                 self.load_report()
-                self.status_label.setText(
-                    "حذف متوقف شد. نسخه اصلی دست‌نخورده است (یا اگر تغییر نام داده بود، با پسوند .old در همان "
-                    "پوشه است). اگر فایل جدید ساخته شده، یک بار دیگر «شروع بررسی» را بزنید تا گزارش به‌روز شود.")
+                self.status_label.setText(self._tr("status_cut_cancelled"))
             else:
                 # Leave the report table and ticked gaps untouched so the user can retry.
-                self.status_label.setText(
-                    f"حذف با خطا تمام شد (کد خروج {exit_code}). جزئیات را در تب «گزارش اجرا» ببینید.")
+                self.status_label.setText(self._tr("status_cut_failed", code=exit_code))
                 self.tabs.setCurrentWidget(self.tab_log)
         self._save_settings()
 
@@ -1450,28 +1562,30 @@ class MainWindow(QMainWindow):
         """Open the media file in VLC (preferred) starting at the gap's start time."""
         if not path or not Path(path).is_file():
             QMessageBox.warning(
-                self, "فایل پیدا نشد",
-                f"فایل برای پخش پیدا نشد (شاید جابه‌جا یا حذف شده است):\n{path}")
+                self, self._tr("dlg_file_missing_title"),
+                self._tr("dlg_file_missing_play", path=path))
             return
         ok, player_name, exact = launch_player(path, start)
         if not ok:
-            QMessageBox.warning(self, "پخش ناموفق", "اجرای پخش‌کننده ممکن نشد.")
+            QMessageBox.warning(
+                self, self._tr("dlg_play_fail_title"), self._tr("dlg_play_fail_body"))
             return
         if self.running:
             return
         name = os.path.basename(path)
         if exact:
-            self.status_label.setText(f"پخش «{name}» از {fmt_clock(start)} با {player_name}…")
+            self.status_label.setText(
+                self._tr("status_play_exact", name=name, time=fmt_clock(start), player=player_name))
         else:
             self.status_label.setText(
-                f"VLC پیدا یا اجرا نشد؛ «{name}» با پخش‌کننده پیش‌فرض از ابتدا باز شد "
-                f"(برای دیدن این بازه به {fmt_clock(start)} بروید).")
+                self._tr("status_play_default", name=name, time=fmt_clock(start)))
 
     def open_report(self) -> None:
         if REPORT_HTML.is_file():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(REPORT_HTML)))
         else:
-            QMessageBox.information(self, "گزارشی نیست", "هنوز گزارش HTML ساخته نشده است.")
+            QMessageBox.information(
+                self, self._tr("dlg_no_report_title"), self._tr("dlg_no_report_body"))
 
     def open_reports_dir(self) -> None:
         if REPORTS_DIR.is_dir():
@@ -1501,10 +1615,10 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         if self.running and self.proc is not None:
-            what = "حذف بازه‌ها" if self.proc_mode == "cut" else "بررسی"
+            what = self._tr("what_cut") if self.proc_mode == "cut" else self._tr("what_scan")
             ans = QMessageBox.question(
-                self, f"{what} در حال اجراست",
-                f"{what} هنوز تمام نشده است. بستن پنجره آن را متوقف می‌کند.\nآیا ببندم؟",
+                self, self._tr("dlg_close_title", what=what),
+                self._tr("dlg_close_body", what=what),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if ans != QMessageBox.Yes:
                 event.ignore()
@@ -1530,7 +1644,10 @@ def main() -> int:
     app.setApplicationName("MeetingSilenceTool")
     app.setOrganizationName("MeetingSilenceTool")
     app.setStyle("Fusion")
-    app.setLayoutDirection(Qt.RightToLeft)
+    saved_lang = normalize_lang(
+        QSettings("MeetingSilenceTool", "MeetingSilenceTool").value("language", DEFAULT_LANG)
+    )
+    app.setLayoutDirection(Qt.RightToLeft if is_rtl(saved_lang) else Qt.LeftToRight)
     if ICON_PATH.is_file():
         app.setWindowIcon(QIcon(str(ICON_PATH)))
     app.setFont(QFont("Segoe UI", 9))

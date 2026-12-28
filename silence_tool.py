@@ -74,6 +74,9 @@ def parse_seconds(text) -> float:
         )
 
 
+from st_i18n import DEFAULT_LANG, SUPPORTED_LANGS
+
+
 def add_common(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--min-silence", type=parse_seconds, default=DEFAULT_MIN_SILENCE,
                     help="minimum no-speech gap to report/cut, e.g. 600, 10m, 30m (default: 600 = 10 minutes)")
@@ -81,6 +84,8 @@ def add_common(sp: argparse.ArgumentParser) -> None:
                     help="seconds of audio kept around speech at each cut boundary (default: 0.4)")
     sp.add_argument("--max-gap-peak-db", type=float, default=None,
                     help="optional: do not cut gaps whose peak level is louder than this (dBFS), e.g. -20")
+    sp.add_argument("--lang", choices=SUPPORTED_LANGS, default=DEFAULT_LANG,
+                    help="HTML report language: en (default), fa, ar")
 
 
 def cmd_scan(args) -> int:
@@ -188,7 +193,7 @@ def cmd_scan(args) -> int:
                     write_json(SCAN_ERRORS_FILE, errors)
                     try:
                         from st_report import generate_report
-                        generate_report(args.min_silence, args.pad, args.max_gap_peak_db, threshold)
+                        generate_report(args.min_silence, args.pad, args.max_gap_peak_db, threshold, lang=args.lang)
                     except Exception as exc:  # noqa: BLE001
                         print(f"[warn] report rebuild failed: {exc}")
                 sys.stdout.flush()
@@ -205,7 +210,7 @@ def cmd_scan(args) -> int:
         print("Nothing new to analyze.")
 
     from st_report import generate_report
-    stats = generate_report(args.min_silence, args.pad, args.max_gap_peak_db, threshold)
+    stats = generate_report(args.min_silence, args.pad, args.max_gap_peak_db, threshold, lang=args.lang)
     print(f"Report: {REPORTS_DIR / 'report.html'}")
     print(f"Files in report: {stats['total_files']} | total {stats['total_duration'] / 3600:.1f} h | "
           f"cuttable {stats['total_cut'] / 3600:.1f} h ({stats['cut_pct']:.1f}%) in {stats['files_ok']} files")
@@ -221,7 +226,7 @@ def cmd_report(args) -> int:
     thr = DEFAULT_THRESHOLD
     if entries:
         thr = float((entries[0].get("params") or {}).get("threshold", DEFAULT_THRESHOLD))
-    stats = generate_report(args.min_silence, args.pad, args.max_gap_peak_db, vad_threshold=thr)
+    stats = generate_report(args.min_silence, args.pad, args.max_gap_peak_db, vad_threshold=thr, lang=args.lang)
     print(f"Report rebuilt: {REPORTS_DIR / 'report.html'}")
     print(f"Files: {stats['total_files']} | total {stats['total_duration'] / 3600:.1f} h | "
           f"cuttable {stats['total_cut'] / 3600:.1f} h ({stats['cut_pct']:.1f}%) in {stats['files_ok']} files | "

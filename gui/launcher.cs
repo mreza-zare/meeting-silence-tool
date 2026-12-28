@@ -12,14 +12,14 @@ internal static class Program
         string script = Path.Combine(exeDir, @"gui\app.py");
         if (!File.Exists(script))
         {
-            ShowError("فایل برنامه پیدا نشد:\n" + script);
+            ShowError("Application file not found:\n" + script);
             return 1;
         }
 
         string python = FindPython();
         if (python == null)
         {
-            ShowError("Python پیدا نشد.\nبرنامه به Python با کتابخانه PyQt5 نیاز دارد.");
+            ShowError("Python was not found.\nThis app requires Python with PyQt5 installed.");
             return 1;
         }
 
@@ -44,7 +44,7 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            ShowError("اجرای برنامه ممکن نشد:\n" + ex.Message);
+            ShowError("Failed to launch the application:\n" + ex.Message);
             return 1;
         }
     }
@@ -119,7 +119,7 @@ internal static class Program
 
     private static void ShowError(string message)
     {
-        MessageBox.Show(message, "بررسی سکوت جلسات",
+        MessageBox.Show(message, "Meeting Silence Tool",
             MessageBoxButtons.OK, MessageBoxIcon.Error);
     }
 }

@@ -24,10 +24,7 @@ from st_core import (
 )
 
 
-def fmt_gap_label(min_silence: float) -> str:
-    if min_silence >= 60 and abs(min_silence / 60 - round(min_silence / 60)) < 1e-6:
-        return f"{int(round(min_silence / 60))} دقیقه"
-    return f"{min_silence:g} ثانیه"
+from st_i18n import DEFAULT_LANG, fmt_gap_label, is_rtl, normalize_lang, peak_level_info, t
 
 
 def collect_items(min_silence: float, pad: float, max_gap_peak_db=None):
@@ -47,25 +44,19 @@ def collect_items(min_silence: float, pad: float, max_gap_peak_db=None):
     return items
 
 
-def _level_badge(peak):
-    if peak is None:
-        return '<span class="lvl">—</span>'
-    peak = float(peak)
-    if peak <= -55:
-        cls, label = "quiet", "ساکت"
-    elif peak <= -35:
-        cls, label = "low", "کم‌صدا"
-    else:
-        cls, label = "loud", "صدای بلند"
+def _level_badge(peak, lang: str = DEFAULT_LANG):
+    cls, label = peak_level_info(peak, lang)
+    if not cls:
+        return f'<span class="lvl">{html.escape(label)}</span>'
     warn = " ⚠" if cls == "loud" else ""
-    return f'<span class="lvl {cls}">{label} ({peak:.0f} dB){warn}</span>'
+    return f'<span class="lvl {cls}">{html.escape(label)} ({float(peak):.0f} dB){warn}</span>'
 
 
 CSS = r"""
 :root{--bg:#f3f4f6;--card:#ffffff;--ink:#111827;--muted:#6b7280;--line:#e5e7eb;--accent:#0f766e;--accent-soft:#ccfbf1;--ok:#15803d;--ok-soft:#dcfce7;--warn:#b45309;--warn-soft:#fef3c7;--quiet:#047857;--low:#4b5563;--loud:#b91c1c;--loud-soft:#fee2e2;}
 *{box-sizing:border-box}
 html,body{margin:0;padding:0}
-body{background:var(--bg);color:var(--ink);font-family:"Vazirmatn","Segoe UI",Tahoma,"Iranian Sans",sans-serif;font-size:14px;line-height:1.65}
+body{background:var(--bg);color:var(--ink);font-family:"Vazirmatn","Segoe UI","Noto Sans Arabic",Tahoma,"Iranian Sans",sans-serif;font-size:14px;line-height:1.65}
 .wrap{max-width:1180px;margin:0 auto;padding:0 18px}
 header.top{background:linear-gradient(135deg,#0f766e,#134e4a);color:#fff;padding:26px 0 22px;margin-bottom:18px}
 header.top h1{margin:0 0 4px;font-size:24px;font-weight:800}
@@ -87,7 +78,7 @@ header.top .sub{margin:0;opacity:.88;font-size:13px}
 .seg button.active{background:#fff;color:var(--accent);font-weight:700;box-shadow:0 1px 2px rgba(0,0,0,.08)}
 .tablewrap{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden;box-shadow:0 1px 2px rgba(0,0,0,.04)}
 table{width:100%;border-collapse:collapse}
-th{background:#f9fafb;color:#4b5563;font-size:12.5px;font-weight:700;text-align:right;padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{background:#f9fafb;color:#4b5563;font-size:12.5px;font-weight:700;text-align:start;padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
 td{padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:middle}
 tr.frow{cursor:pointer}
 tr.frow:hover{background:#f8fafc}
@@ -160,7 +151,7 @@ JS = r"""
 """
 
 
-def _row_html(idx: int, it: dict, min_silence_label: str) -> tuple[str, str]:
+def _row_html(idx: int, it: dict, min_silence_label: str, lang: str = DEFAULT_LANG) -> tuple[str, str]:
     e = it["entry"]
     plan = it["plan"]
     rel = it["relpath"] or os.path.basename(e["path"])
@@ -180,11 +171,11 @@ def _row_html(idx: int, it: dict, min_silence_label: str) -> tuple[str, str]:
     notes = plan["notes"]
     n_notes = len(notes)
     if status == "ok":
-        badge = f'<span class="badge ok">{n_notes} بخش خالی</span>'
+        badge = f'<span class="badge ok">{esc(t("rep_badge_ok", lang, n=n_notes))}</span>'
     elif status == "no_silence":
-        badge = '<span class="badge mute">ندارد</span>'
+        badge = f'<span class="badge mute">{esc(t("rep_badge_no_silence", lang))}</span>'
     else:
-        badge = '<span class="badge warn">بدون گفتار</span>'
+        badge = f'<span class="badge warn">{esc(t("rep_badge_no_speech", lang))}</span>'
 
     has_detail = n_notes > 0 or status == "no_speech"
     target = f"d-{idx}"
@@ -210,36 +201,37 @@ def _row_html(idx: int, it: dict, min_silence_label: str) -> tuple[str, str]:
     d = []
     d.append(f'<div class="detailbox">')
     d.append(f'<div class="dpath">{esc(e["path"])}</div>')
-    spec_line = [f'مدت: <span dir="ltr">{fmt_clock(plan["duration"])}</span>']
+    spec_line = [f'{esc(t("rep_spec_dur", lang))}: <span dir="ltr">{fmt_clock(plan["duration"])}</span>']
     if e.get("has_video"):
         spec_line.append(
-            f'ویدئو: {esc(e.get("video_codec", "?"))} {e.get("width", 0)}×{e.get("height", 0)} @ {e.get("fps", 0):g}fps'
+            f'{esc(t("rep_spec_video", lang))}: {esc(e.get("video_codec", "?"))} {e.get("width", 0)}×{e.get("height", 0)} @ {e.get("fps", 0):g}fps'
         )
     abr = e.get("audio_bitrate") or 0
     spec_line.append(
-        f'صدا: {esc(e.get("audio_codec", "?"))}'
+        f'{esc(t("rep_spec_audio", lang))}: {esc(e.get("audio_codec", "?"))}'
         + (f' {abr / 1000:.0f}k' if abr else "")
     )
-    spec_line.append(f'حجم: {e["size"] / 1e6:,.1f} MB')
+    spec_line.append(f'{esc(t("rep_spec_size", lang))}: {e["size"] / 1e6:,.1f} MB')
     if e.get("noise_floor_db") is not None:
-        spec_line.append(f'نویز پایه: {e["noise_floor_db"]:.0f} dB')
+        spec_line.append(f'{esc(t("rep_spec_noise", lang))}: {e["noise_floor_db"]:.0f} dB')
     if e.get("speech_seconds") is not None:
-        spec_line.append(f'زمان گفتار: {fmt_hms(e["speech_seconds"])}')
+        spec_line.append(f'{esc(t("rep_spec_speech", lang))}: {fmt_hms(e["speech_seconds"])}')
     d.append(f'<div class="dspecs">{" · ".join(spec_line)}</div>')
 
     if status == "no_speech":
-        d.append('<div class="note">در کل این فایل گفتار قابل‌تشخیصی پیدا نشد؛ بنابراین به‌صورت خودکار برش داده نمی‌شود.</div>')
+        d.append(f'<div class="note">{esc(t("rep_no_speech_note", lang))}</div>')
     if n_notes:
         d.append('<table class="gaps"><thead><tr>'
-                 '<th>#</th><th>شروع</th><th>پایان</th><th>مدت سکوت</th>'
-                 '<th>بلندی صدا در سکوت</th><th>بازه حذف</th><th>مدت حذف</th>'
+                 f'<th>#</th><th>{esc(t("rep_gap_start", lang))}</th><th>{esc(t("rep_gap_end", lang))}</th>'
+                 f'<th>{esc(t("rep_gap_len", lang))}</th><th>{esc(t("rep_gap_level", lang))}</th>'
+                 f'<th>{esc(t("rep_gap_cut_range", lang))}</th><th>{esc(t("rep_gap_cut_len", lang))}</th>'
                  '</tr></thead><tbody>')
         for j, n in enumerate(notes, 1):
             if n["cut"]:
                 cut_range = f'{fmt_clock(n["cut_start"])} – {fmt_clock(n["cut_end"])}'
                 cut_len = fmt_hms(n["cut_length"])
             elif n["protected"]:
-                cut_range = "محافظت‌شده (صدای بلند)"
+                cut_range = esc(t("protected_loud", lang))
                 cut_len = "—"
             else:
                 cut_range = "—"
@@ -249,7 +241,7 @@ def _row_html(idx: int, it: dict, min_silence_label: str) -> tuple[str, str]:
                 f'<td class="t">{fmt_clock(n["start"])}</td>'
                 f'<td class="t">{fmt_clock(n["end"])}</td>'
                 f'<td class="t">{fmt_hms(n["length"])}</td>'
-                f'<td>{_level_badge(n["peak_db"])}</td>'
+                f'<td>{_level_badge(n["peak_db"], lang)}</td>'
                 f'<td class="t">{cut_range}</td>'
                 f'<td class="t">{cut_len}</td></tr>'
             )
@@ -262,9 +254,11 @@ def _row_html(idx: int, it: dict, min_silence_label: str) -> tuple[str, str]:
     return row, detail_row
 
 
-def write_html(items, stats, params, errors) -> None:
+def write_html(items, stats, params, errors, lang: str = DEFAULT_LANG) -> None:
+    lang = normalize_lang(lang)
+    direction = "rtl" if is_rtl(lang) else "ltr"
     min_silence = params["min_silence"]
-    label = fmt_gap_label(min_silence)
+    label = fmt_gap_label(min_silence, lang)
     esc = lambda s: html.escape(str(s), quote=True)
 
     rows_html = []
@@ -272,12 +266,12 @@ def write_html(items, stats, params, errors) -> None:
     for idx, it in enumerate(items, 1):
         status = it["plan"]["status"]
         counts[status] += 1
-        r, d = _row_html(idx, it, label)
+        r, d = _row_html(idx, it, label, lang)
         rows_html.append(r)
         if d:
             rows_html.append(d)
     if not rows_html:
-        rows_html.append('<tr><td colspan="7" class="empty">هنوز فایلی اسکن نشده است.</td></tr>')
+        rows_html.append(f'<tr><td colspan="7" class="empty">{esc(t("rep_empty", lang))}</td></tr>')
 
     total_files = stats["total_files"]
     total_duration = stats["total_duration"]
@@ -292,55 +286,56 @@ def write_html(items, stats, params, errors) -> None:
             for p, info in sorted(errors.items())
         )
         err_html = (
-            f'<section class="errors"><h3>فایل‌هایی که تحلیل نشدند ({len(errors)})</h3>'
+            f'<section class="errors"><h3>{esc(t("rep_errors_title", lang, n=len(errors)))}</h3>'
             f'<ul>{lis}</ul></section>'
         )
 
-    protected_note = ""
+    protected_chip = ""
     if params.get("max_gap_peak_db") is not None:
-        protected_note = f" · محافظت از سکوت‌های بلندتر از {params['max_gap_peak_db']:g} dB: فعال"
+        protected_chip = f'<span class="chip">{esc(t("rep_chip_protected", lang, db=params["max_gap_peak_db"]))}</span>'
 
+    unit_h = esc(t("unit_hours_word", lang))
     doc = f"""<!doctype html>
-<html lang="fa" dir="rtl">
+<html lang="{lang}" dir="{direction}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>گزارش بخش‌های خالی جلسات</title>
+<title>{esc(t("rep_title", lang))}</title>
 <style>{CSS}</style>
 </head>
 <body>
 <header class="top"><div class="wrap">
-  <h1>گزارش بخش‌های خالی جلسات</h1>
-  <p class="sub">تشخیص بخش‌های بدون صحبت با Silero VAD · ساخته‌شده در {esc(stats["generated_at"])}</p>
+  <h1>{esc(t("rep_title", lang))}</h1>
+  <p class="sub">{esc(t("rep_subtitle", lang, generated_at=stats["generated_at"]))}</p>
   <div class="chips">
-    <span class="chip">حداقل طول سکوت: {esc(label)}</span>
-    <span class="chip">حاشیه نگه‌داری اطراف گفتار: {params["pad"]:g} ثانیه</span>
-    <span class="chip">آستانه VAD: {params["vad_threshold"]:g}</span>
-    {f'<span class="chip">{esc(protected_note.lstrip(" · "))}</span>' if protected_note else ''}
+    <span class="chip">{esc(t("rep_chip_min_silence", lang, label=label))}</span>
+    <span class="chip">{esc(t("rep_chip_pad", lang, pad=params["pad"]))}</span>
+    <span class="chip">{esc(t("rep_chip_vad", lang, thr=params["vad_threshold"]))}</span>
+    {protected_chip}
   </div>
 </div></header>
 <main class="wrap">
   <section class="cards">
-    <div class="card"><div class="k">فایل‌های بررسی‌شده</div><div class="v">{total_files:,}</div><div class="h">از {stats["discovered"]:,} فایل پیدا شده</div></div>
-    <div class="card"><div class="k">مدت کل</div><div class="v">{total_duration / 3600:,.1f}<small>ساعت</small></div><div class="h">{fmt_hms(total_duration)}</div></div>
-    <div class="card teal"><div class="k">قابل حذف (سکوت ≥ {esc(label)})</div><div class="v">{cut_s / 3600:,.1f}<small>ساعت</small></div><div class="h">{cut_pct:.1f}٪ کل · در {counts.get("ok", 0):,} فایل</div></div>
-    <div class="card"><div class="k">مدت باقی‌مانده پس از برش</div><div class="v">{after_s / 3600:,.1f}<small>ساعت</small></div><div class="h">{fmt_hms(after_s)}</div></div>
+    <div class="card"><div class="k">{esc(t("rep_card_files", lang))}</div><div class="v">{total_files:,}</div><div class="h">{esc(t("rep_card_files_hint", lang, discovered=stats["discovered"]))}</div></div>
+    <div class="card"><div class="k">{esc(t("rep_card_duration", lang))}</div><div class="v">{total_duration / 3600:,.1f}<small>{unit_h}</small></div><div class="h">{fmt_hms(total_duration)}</div></div>
+    <div class="card teal"><div class="k">{esc(t("rep_card_cut", lang, label=label))}</div><div class="v">{cut_s / 3600:,.1f}<small>{unit_h}</small></div><div class="h">{esc(t("rep_card_cut_hint", lang, pct=cut_pct, count=counts.get("ok", 0)))}</div></div>
+    <div class="card"><div class="k">{esc(t("rep_card_keep", lang))}</div><div class="v">{after_s / 3600:,.1f}<small>{unit_h}</small></div><div class="h">{fmt_hms(after_s)}</div></div>
   </section>
 
   <section class="toolbar">
-    <input id="q" type="search" placeholder="جستجو در نام فایل یا پوشه…" autocomplete="off">
+    <input id="q" type="search" placeholder="{esc(t("rep_search_placeholder", lang))}" autocomplete="off">
     <div class="seg">
-      <button class="active" data-f="all">همه ({total_files})</button>
-      <button data-f="ok">دارای سکوت بلند ({counts.get("ok", 0)})</button>
-      <button data-f="no_silence">بدون سکوت بلند ({counts.get("no_silence", 0)})</button>
-      <button data-f="no_speech">بدون گفتار ({counts.get("no_speech", 0)})</button>
+      <button class="active" data-f="all">{esc(t("rep_filter_all", lang, n=total_files))}</button>
+      <button data-f="ok">{esc(t("rep_filter_ok", lang, n=counts.get("ok", 0)))}</button>
+      <button data-f="no_silence">{esc(t("rep_filter_no_silence", lang, n=counts.get("no_silence", 0)))}</button>
+      <button data-f="no_speech">{esc(t("rep_filter_no_speech", lang, n=counts.get("no_speech", 0)))}</button>
     </div>
   </section>
 
   <section class="tablewrap">
     <table>
       <thead><tr>
-        <th>#</th><th>فایل</th><th>مدت</th><th>سکوت قابل حذف</th><th>درصد</th><th>تعداد</th><th>وضعیت</th>
+        <th>#</th><th>{esc(t("rep_th_file", lang))}</th><th>{esc(t("rep_th_duration", lang))}</th><th>{esc(t("rep_th_cut", lang))}</th><th>{esc(t("rep_th_pct", lang))}</th><th>{esc(t("rep_th_count", lang))}</th><th>{esc(t("rep_th_status", lang))}</th>
       </tr></thead>
       <tbody>
         {"".join(rows_html)}
@@ -348,12 +343,10 @@ def write_html(items, stats, params, errors) -> None:
     </table>
   </section>
   {err_html}
-  <p class="note">برای دیدن بازه‌های دقیق هر فایل روی سطر آن کلیک کنید. ستون «سکوت قابل حذف» مقدار برنامه‌ریزی‌شده برای حذف (بعد از کم‌کردن حاشیه نگه‌داری) است.
-  برش ویدئو به‌صورت پیش‌فرض بدون بازکدگذاری و روی کی‌فریم‌ها انجام می‌شود؛ بنابراین ممکن است چند ثانیه بیشتر از این مقدار نگه داشته شود تا هیچ بخشی از گفتار حذف نشود.
-  فایل‌های برش‌خورده به‌صورت درجا، از این گزارش کنار گذاشته می‌شوند و سابقه‌شان در <span dir="ltr">reports/logs/cut_log.jsonl</span> می‌ماند.</p>
+  <p class="note">{esc(t("rep_note_prefix", lang))} <span dir="ltr">reports/logs/cut_log.jsonl</span>.</p>
   <footer>
-    پارامترهای ساخت این گزارش: حداقل سکوت {min_silence:g} ثانیه · حاشیه {params["pad"]:g} ثانیه · آستانه VAD {params["vad_threshold"]:g}.
-    برای ساخت دوباره با پارامترهای دیگر: <span dir="ltr">python silence_tool.py report --min-silence ... --pad ...</span>
+    {esc(t("rep_footer_params", lang, min_s=min_silence, pad=params["pad"], thr=params["vad_threshold"]))}
+    {esc(t("rep_footer_rebuild", lang))} <span dir="ltr">python silence_tool.py report --min-silence ... --pad ... --lang {lang}</span>
   </footer>
 </main>
 <script>{JS}</script>
@@ -364,7 +357,8 @@ def write_html(items, stats, params, errors) -> None:
 
 
 def generate_report(min_silence: float, pad: float, max_gap_peak_db=None, vad_threshold: float = 0.5,
-                    discovered_count: int | None = None) -> dict:
+                    discovered_count: int | None = None, lang: str = DEFAULT_LANG) -> dict:
+    lang = normalize_lang(lang)
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     items = collect_items(min_silence, pad, max_gap_peak_db)
@@ -395,6 +389,7 @@ def generate_report(min_silence: float, pad: float, max_gap_peak_db=None, vad_th
         "pad": pad,
         "max_gap_peak_db": max_gap_peak_db,
         "vad_threshold": vad_threshold,
+        "lang": lang,
     }
 
     # JSON
@@ -460,5 +455,5 @@ def generate_report(min_silence: float, pad: float, max_gap_peak_db=None, vad_th
                     f"{n['cut_length']:.3f}", fmt_hms(n["cut_length"]), int(n["cut"]), int(n["protected"]),
                 ])
 
-    write_html(items, stats, params, errors)
+    write_html(items, stats, params, errors, lang=lang)
     return stats

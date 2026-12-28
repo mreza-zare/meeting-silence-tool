@@ -1,16 +1,16 @@
-# فهرست مستندات
+# Documentation Index
 
-مخاطب: کاربران، نگهدارندگان و عامل‌های کدنویس. این فهرست همه مستندات پروژه (درون و بیرون `docs/`) را با کاربرد، مخاطب و وضعیت نشان می‌دهد. همه منابع زیر **فعلی** هستند؛ برنامه یا سند تاریخی جداگانه‌ای وجود ندارد.
+Audience: users, maintainers, and coding agents. This index lists every project document (inside and outside `docs/`) with its scope, audience, and status. All sources below are **current**; there are no separate roadmaps or archived design docs.
 
-| سند | چه چیزی را پوشش می‌دهد | برای چه کسی / چه زمانی |
+| Document | Covers | Audience / When to read |
 |---|---|---|
-| [README](../README.md) | راهنمای کاربر و عملیات: شروع سریع با پنجره گرافیکی (`MeetingSilenceTool.exe`)، پیش‌نیازها، دستورهای `scan`/`report`/`cut`/`cut-gaps`، گزینه‌ها، فضای دیسک، رفع اشکال و نتایج تست آزمایشی | کاربران و اپراتورها؛ برای اجرا و عیب‌یابی |
-| [AGENTS.md](../AGENTS.md) | قاعده شروع کار و به‌روزرسانی مستندات برای عامل‌های کدنویس | عامل‌ها؛ پیش از هر تغییر |
-| [product.md](product.md) | هدف، کاربران، قابلیت‌ها (شامل پنجره گرافیکی)، جریان‌های اصلی، قواعد قابل‌مشاهده و محدودیت‌ها | کاربران و مشارکت‌کنندگان؛ برای سنجش یا تغییر رفتار |
-| [architecture.md](architecture.md) | مؤلفه‌ها (CLI، GUI، لانچر)، مسئولیت‌ها، جریان داده، فایل‌های ماندگار، وابستگی‌ها، مرزها و رفتار خطا | مشارکت‌کنندگان و عامل‌ها؛ برای تغییر کد |
-| [decisions.md](decisions.md) | تصمیم‌های پایدار و دلیل آن‌ها: برش `smart` پیش‌فرض، تنظیمات تشخیص گفتار، رابط گرافیکی نازک روی CLI، مدیریت منابع اسکن و حذف بازه‌های انتخابی با پشتیبان `.old` و متادیتای `title`/`artist` | نگهدارندگان؛ پیش از تغییرهای پرریسک |
+| [README](../README.md) | User & operations guide: GUI quick start (`MeetingSilenceTool.exe`), requirements, `scan`/`report`/`cut`/`cut-gaps` commands, options, disk space, troubleshooting, and historical test results | Users and operators; for running and debugging |
+| [AGENTS.md](../AGENTS.md) | Pre-work checklist, doc update rules, and minimal-coding guidelines for coding agents | Agents; before any change |
+| [product.md](product.md) | Goal, users, capabilities (including the desktop GUI and languages), core workflows, observable rules, and limits | Users and contributors; when evaluating or changing behavior |
+| [architecture.md](architecture.md) | Components (CLI, i18n, GUI, launcher), responsibilities, data flow, persisted state, dependencies, boundaries, and error behavior | Contributors and agents; before modifying code |
+| [decisions.md](decisions.md) | Durable decisions and rationale (`D1`–`D7`): default `smart` cutting, VAD settings, thin GUI over CLI, scan resource management, selective gap removal with `.old` backup and `title`/`artist` metadata, cut speed optimizations, and lightweight i18n | Maintainers; before high-risk changes |
 
-یادداشت‌ها:
-- `reports/` و `output/` خروجی زمان اجرا هستند، نه مستندات پروژه؛ در `.gitignore` قرار دارند و در مخزن عمومی کامیت نمی‌شوند.
-- پایگاه داده‌ای وجود ندارد؛ `docs/database.md` لازم نیست (توضیح در [architecture.md](architecture.md)).
-- مستندات جداگانه برای ماژول‌ها یا برنامه آینده وجود ندارد؛ جزئیات فنی در همین `architecture.md` و کد آمده است.
+Notes:
+- `reports/` and `output/` are runtime outputs, not project documentation; they are gitignored and never committed to this public repository.
+- There is no database; `docs/database.md` is not needed (see [architecture.md](architecture.md)).
+- Separate per-module docs and future roadmaps are intentionally omitted; technical details live in [architecture.md](architecture.md) and the code.
