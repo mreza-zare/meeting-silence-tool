@@ -319,11 +319,13 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = QSettings("MeetingSilenceTool", "MeetingSilenceTool")
         self.proc: QProcess | None = None
+        self.proc_mode: str | None = None  # "scan" or "cut" while a child process runs
         self.running = False
         self.cancelling = False
         self.out_buf = ""
         self.report: dict | None = None
         self._paths_file: str | None = None
+        self._cut_source_path: str | None = None
 
         self.setWindowTitle("بررسی سکوت جلسات")
         if ICON_PATH.is_file():
@@ -561,15 +563,30 @@ class MainWindow(QMainWindow):
         dl.setSpacing(6)
         self.details_title = QLabel("بازه‌های سکوت فایل انتخاب‌شده", objectName="sectionTitle")
         dl.addWidget(self.details_title)
+        gap_bar = QHBoxLayout()
+        gap_bar.setSpacing(8)
+        self.remove_gaps_btn = QPushButton("حذف بازه‌های انتخاب‌شده")
+        self.remove_gaps_btn.setObjectName("danger")
+        self.remove_gaps_btn.setToolTip(
+            "بازه‌های تیک‌خورده از فایل انتخاب‌شده حذف می‌شوند؛ فایل فعلی دست‌نخورده با پسوند .old "
+            "در همان پوشه نگه داشته می‌شود و فایل جدید با همان نام و title/artist مناسب ساخته می‌شود.")
+        self.remove_gaps_btn.setEnabled(False)
+        self.remove_gaps_btn.clicked.connect(self.remove_selected_gaps)
+        gap_bar.addWidget(self.remove_gaps_btn)
+        self.gap_sel_label = QLabel("", objectName="muted")
+        gap_bar.addWidget(self.gap_sel_label)
+        gap_bar.addStretch(1)
+        dl.addLayout(gap_bar)
         self.gaps_table = self._make_table(
-            ["#", "شروع", "پایان", "مدت سکوت", "بازه حذف", "اوج صدا", "پخش"])
+            ["انتخاب", "#", "شروع", "پایان", "مدت سکوت", "بازه حذف", "اوج صدا", "پخش"])
         gh = self.gaps_table.horizontalHeader()
-        for c in (0, 1, 2, 3, 5):
+        for c in (0, 1, 2, 3, 4, 6):
             gh.setSectionResizeMode(c, QHeaderView.ResizeToContents)
-        gh.setSectionResizeMode(4, QHeaderView.Stretch)
-        gh.setSectionResizeMode(6, QHeaderView.Fixed)
-        self.gaps_table.setColumnWidth(6, 104)
+        gh.setSectionResizeMode(5, QHeaderView.Stretch)
+        gh.setSectionResizeMode(7, QHeaderView.Fixed)
+        self.gaps_table.setColumnWidth(7, 104)
         self.gaps_table.verticalHeader().setDefaultSectionSize(32)
+        self.gaps_table.itemChanged.connect(self._on_gap_item_changed)
         dl.addWidget(self.gaps_table, 1)
         splitter.addWidget(detail)
         splitter.setStretchFactor(0, 2)
@@ -736,6 +753,7 @@ class MainWindow(QMainWindow):
             self.meta_label.setText("هنوز گزارشی ذخیره نشده است.")
             self.files_table.setRowCount(0)
             self.gaps_table.setRowCount(0)
+            self._update_gap_selection()
             self._set_empty("هنوز گزارشی ثبت نشده است.\nیک پوشه انتخاب کنید و «شروع بررسی» را بزنید.")
             self._refresh_report_buttons()
             return
@@ -873,6 +891,7 @@ class MainWindow(QMainWindow):
         self.files_table.blockSignals(False)
 
         if not rows:
+            self._update_gap_selection()
             if not files:
                 if self._folder_filter_active():
                     self._set_empty(
@@ -898,11 +917,13 @@ class MainWindow(QMainWindow):
         if row < 0 or self.report is None:
             self.details_title.setText("بازه‌های سکوت فایل انتخاب‌شده")
             self.gaps_table.setRowCount(0)
+            self._update_gap_selection()
             return
         item = self.files_table.item(row, 0)
         f = item.data(Qt.UserRole) if item is not None else None
         if not isinstance(f, dict):
             self.gaps_table.setRowCount(0)
+            self._update_gap_selection()
             return
         notes = list(f.get("notes") or [])
         status = f.get("status")
@@ -912,14 +933,32 @@ class MainWindow(QMainWindow):
             else:
                 self.details_title.setText("این فایل هیچ بازه بدون گفتارِ قابل‌گزارشی ندارد.")
             self.gaps_table.setRowCount(0)
+            self._update_gap_selection()
             return
 
         full_path = str(f.get("path", ""))
         name = os.path.basename(full_path)
         self.details_title.setText(f"بازه‌های سکوت «\u200e{name}\u200e»")
+        self.gaps_table.blockSignals(True)
         self.gaps_table.setRowCount(len(notes))
         for j, n in enumerate(notes, 1):
+            table_row = j - 1
             start_s = float(n.get("start", 0.0))
+            can_cut = bool(n.get("cut"))
+            chk = QTableWidgetItem()
+            if can_cut:
+                chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                chk.setCheckState(Qt.Unchecked)
+                chk.setToolTip(
+                    f"حذف این بازه ({fmt_hms(float(n.get('cut_length', n.get('length', 0.0)) or 0.0))})")
+            else:
+                chk.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                chk.setToolTip("این بازه قابل حذف نیست"
+                               + (" (محافظت‌شده: صدای بلند)" if n.get("protected") else ""))
+            chk.setData(Qt.UserRole, j)
+            chk.setData(Qt.UserRole + 1, float(n.get("cut_length", 0.0) or 0.0))
+            self.gaps_table.setItem(table_row, 0, chk)
+
             vals = [
                 str(j),
                 fmt_clock(start_s),
@@ -936,10 +975,10 @@ class MainWindow(QMainWindow):
                 vals[4] = "محافظت‌شده (صدای بلند)"
             else:
                 vals[4] = "—"
-            for c, text in enumerate(vals):
+            for c, text in enumerate(vals, start=1):
                 it = QTableWidgetItem(text)
                 it.setTextAlignment(Qt.AlignCenter)
-                if c == 5:
+                if c == 6:
                     peak = n.get("peak_db")
                     try:
                         pv = float(peak) if peak is not None else None
@@ -950,7 +989,7 @@ class MainWindow(QMainWindow):
                             it.setForeground(QColor("#b91c1c"))
                         elif pv <= -55:
                             it.setForeground(QColor("#047857"))
-                self.gaps_table.setItem(j - 1, c, it)
+                self.gaps_table.setItem(table_row, c, it)
 
             holder = QWidget()
             hl = QHBoxLayout(holder)
@@ -963,7 +1002,153 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(
                 lambda _checked=False, p=full_path, s=start_s: self.play_gap(p, s))
             hl.addWidget(btn, 0, Qt.AlignCenter)
-            self.gaps_table.setCellWidget(j - 1, 6, holder)
+            self.gaps_table.setCellWidget(table_row, 7, holder)
+        self.gaps_table.blockSignals(False)
+        self._update_gap_selection()
+
+    def _selected_gap_rows(self) -> list[int]:
+        """1-based gap numbers whose checkbox is ticked."""
+        out: list[int] = []
+        for r in range(self.gaps_table.rowCount()):
+            it = self.gaps_table.item(r, 0)
+            if it is not None and (it.flags() & Qt.ItemIsUserCheckable) and it.checkState() == Qt.Checked:
+                num = it.data(Qt.UserRole)
+                out.append(int(num) if num is not None else r + 1)
+        return out
+
+    def _selected_gap_cut_seconds(self) -> float:
+        total = 0.0
+        for r in range(self.gaps_table.rowCount()):
+            it = self.gaps_table.item(r, 0)
+            if it is not None and (it.flags() & Qt.ItemIsUserCheckable) and it.checkState() == Qt.Checked:
+                try:
+                    total += float(it.data(Qt.UserRole + 1) or 0.0)
+                except (TypeError, ValueError):
+                    pass
+        return total
+
+    def _on_gap_item_changed(self, item) -> None:
+        if item is not None and item.column() == 0:
+            self._update_gap_selection()
+
+    def _update_gap_selection(self) -> None:
+        picks = self._selected_gap_rows()
+        if picks:
+            self.gap_sel_label.setText(
+                f"{len(picks)} بازه انتخاب شده · {fmt_hms(self._selected_gap_cut_seconds())}")
+        elif self.gaps_table.rowCount() > 0:
+            self.gap_sel_label.setText("برای حذف، بازه‌های موردنظر را تیک بزنید.")
+        else:
+            self.gap_sel_label.setText("")
+        self.remove_gaps_btn.setEnabled(bool(picks) and not self.running)
+
+    def _current_gap_file(self) -> dict | None:
+        row = self.files_table.currentRow()
+        if row < 0:
+            return None
+        item = self.files_table.item(row, 0)
+        f = item.data(Qt.UserRole) if item is not None else None
+        return f if isinstance(f, dict) else None
+
+    def _select_file_by_path(self, path: str) -> bool:
+        want = os.path.normcase(os.path.abspath(path))
+        for r in range(self.files_table.rowCount()):
+            it = self.files_table.item(r, 0)
+            f = it.data(Qt.UserRole) if it is not None else None
+            if isinstance(f, dict) and os.path.normcase(os.path.abspath(str(f.get("path", "")))) == want:
+                self.files_table.setCurrentCell(r, 0)
+                self._show_selected_gaps()
+                return True
+        return False
+
+    def remove_selected_gaps(self) -> None:
+        """Remove the ticked gaps from the selected file via `silence_tool.py cut-gaps`."""
+        if self.running:
+            return
+        picks = self._selected_gap_rows()
+        if not picks:
+            QMessageBox.warning(
+                self, "بازه‌ای انتخاب نشده",
+                "هیچ بازه‌ای تیک نخورده است. بازه‌هایی که می‌خواهید حذف شوند را تیک بزنید.")
+            return
+        f = self._current_gap_file()
+        if f is None:
+            return
+        path = str(f.get("path", ""))
+        if not path or not Path(path).is_file():
+            QMessageBox.warning(
+                self, "فایل پیدا نشد",
+                f"فایل برای حذف پیدا نشد (شاید جابه‌جا یا حذف شده است):\n{path}")
+            return
+        notes = list(f.get("notes") or [])
+        if any(i < 1 or i > len(notes) or not notes[i - 1].get("cut") for i in picks):
+            QMessageBox.warning(
+                self, "بازه نامعتبر",
+                "فهرست بازه‌ها با گزارش فعلی هم‌خوانی ندارد؛ گزارش را دوباره بارگذاری کنید.")
+            return
+        total_cut = sum(
+            float(notes[i - 1].get("cut_length", notes[i - 1].get("length", 0.0)) or 0.0)
+            for i in picks)
+        name = os.path.basename(path)
+        stem = Path(path).stem
+        old_preview = os.path.basename(path + ".old")
+        text = (
+            f"{len(picks)} بازه انتخاب‌شده (مجموع {fmt_hms(total_cut)}) از فایل «{name}» حذف می‌شود.\n\n"
+            f"• فایل فعلی دست‌نخورده به «{old_preview}» تغییر نام می‌یابد "
+            "(اگر از قبل باشد، شماره می‌خورد: .old2 و ...).\n"
+            f"• فایل جدید با همان نام «{name}» ساخته می‌شود و title و artist آن «{stem}» تنظیم می‌شود.\n"
+            "• بعد از حذف، فایل جدید دوباره بررسی می‌شود تا بازه‌های باقی‌مانده به‌روز شوند.\n\n"
+            "ادامه می‌دهید؟"
+        )
+        ans = QMessageBox.question(
+            self, "حذف بازه‌های انتخاب‌شده", text,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ans != QMessageBox.Yes:
+            return
+
+        params = (self.report or {}).get("params") or {}
+        try:
+            min_s = float(params.get("min_silence", 600))
+            pad = float(params.get("pad", 0.4))
+        except (TypeError, ValueError):
+            min_s, pad = 600.0, 0.4
+        cmd_args = [
+            "-u", str(SCRIPT), "cut-gaps", path,
+            "--gaps", ",".join(str(i) for i in picks),
+            "--min-silence", f"{min_s:g}",
+            "--pad", f"{pad:g}",
+        ]
+        max_peak = params.get("max_gap_peak_db")
+        if max_peak is not None:
+            try:
+                cmd_args += ["--max-gap-peak-db", f"{float(max_peak):g}"]
+            except (TypeError, ValueError):
+                pass
+        self._cleanup_paths_file()
+        self.out_buf = ""
+        self.cancelling = False
+        self.log.clear()
+        self._append_log(
+            f"$ python silence_tool.py cut-gaps \"{name}\" --gaps {','.join(str(i) for i in picks)} "
+            f"--min-silence {min_s:g} --pad {pad:g}")
+        self._append_log("")
+        self.proc = QProcess(self)
+        self.proc.setWorkingDirectory(str(APP_DIR))
+        self.proc.setProcessChannelMode(QProcess.MergedChannels)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONIOENCODING", "utf-8")
+        env.insert("PYTHONUTF8", "1")
+        self.proc.setProcessEnvironment(env)
+        self.proc.readyReadStandardOutput.connect(self._on_proc_output)
+        self.proc.finished.connect(self._on_cut_finished)
+        self.proc.errorOccurred.connect(self._on_proc_error)
+        self.proc_mode = "cut"
+        self._cut_source_path = path
+        self._set_running(True)
+        self.progress.setRange(0, 0)
+        self.status_label.setText(
+            f"در حال حذف {len(picks)} بازه از «{name}»… (فایل فعلی با پسوند .old نگه داشته می‌شود)")
+        self.proc.start(sys.executable, cmd_args)
 
     # ------------------------------------------------------------- scanning
     def _append_log(self, line: str) -> None:
@@ -1037,6 +1222,7 @@ class MainWindow(QMainWindow):
         self.proc.readyReadStandardOutput.connect(self._on_proc_output)
         self.proc.finished.connect(self._on_scan_finished)
         self.proc.errorOccurred.connect(self._on_proc_error)
+        self.proc_mode = "scan"
 
         self._set_running(True)
         self.progress.setRange(0, 0)
@@ -1050,6 +1236,7 @@ class MainWindow(QMainWindow):
         self.start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         self._update_checked_count()
+        self._update_gap_selection()
 
     def _on_proc_output(self) -> None:
         if self.proc is None:
@@ -1094,21 +1281,36 @@ class MainWindow(QMainWindow):
             self.progress.setRange(0, 1)
             self.progress.setValue(1)
             self.status_label.setText("تحلیل تمام شد؛ در حال ساخت گزارش…")
+            return
+        if self.proc_mode == "cut":
+            if line.startswith("Re-analyzing updated file"):
+                self.status_label.setText("حذف انجام شد؛ در حال تحلیل دوباره فایل جدید…")
+            elif line.startswith("Updated analysis saved"):
+                self.status_label.setText("تحلیل فایل جدید ذخیره شد؛ در حال ساخت گزارش…")
 
     def _on_proc_error(self, err) -> None:
         if err == QProcess.FailedToStart:
             self._cleanup_paths_file()
+            self.cancelling = False
+            self.proc_mode = None
             self._set_running(False)
+            self.stop_btn.setEnabled(False)
             self.progress.setRange(0, 1)
             self.progress.setValue(0)
             self.status_label.setText("اجرای برنامه ممکن نشد (خطا در شروع پردازش پایتون).")
+            if self.proc is not None:
+                self.proc.deleteLater()
+                self.proc = None
 
     def stop_scan(self) -> None:
         if not self.running or self.proc is None:
             return
         self.cancelling = True
         self.stop_btn.setEnabled(False)
-        self.status_label.setText("در حال توقف… فایل‌های تکمیل‌شده ذخیره می‌شوند.")
+        if self.proc_mode == "cut":
+            self.status_label.setText("در حال توقف حذف… فایل اصلی دست‌نخورده می‌ماند.")
+        else:
+            self.status_label.setText("در حال توقف… فایل‌های تکمیل‌شده ذخیره می‌شوند.")
         pid = int(self.proc.processId())
         if pid > 0:
             try:
@@ -1144,11 +1346,13 @@ class MainWindow(QMainWindow):
                 self._handle_line(self.out_buf.rstrip("\r"))
                 self.out_buf = ""
         self._cleanup_paths_file()
+        cancelled = self.cancelling
+        self.cancelling = False
+        self.proc_mode = None
         self._set_running(False)
         self.stop_btn.setEnabled(False)
 
-        if self.cancelling:
-            self.cancelling = False
+        if cancelled:
             self._rebuild_report_after_cancel()
             self.load_report()
             self.progress.setRange(0, 1)
@@ -1178,6 +1382,68 @@ class MainWindow(QMainWindow):
         if self.proc is not None:
             self.proc.deleteLater()
             self.proc = None
+
+    def _on_cut_finished(self, exit_code: int, exit_status) -> None:
+        if self.proc is not None:
+            self._on_proc_output()
+            if self.out_buf.strip():
+                self._handle_line(self.out_buf.rstrip("\r"))
+                self.out_buf = ""
+        self._cleanup_paths_file()
+        cancelled = self.cancelling
+        self.cancelling = False
+        self.proc_mode = None
+        self._set_running(False)
+        self.stop_btn.setEnabled(False)
+        if self.proc is not None:
+            self.proc.deleteLater()
+            self.proc = None
+
+        src = self._cut_source_path or ""
+        self._cut_source_path = None
+        ok = (not cancelled and exit_status == QProcess.NormalExit and exit_code == 0)
+        if ok:
+            self.load_report()
+            target = src if src and Path(src).is_file() else ""
+            if not target and src:
+                # container extension may change (e.g. .aac -> .m4a): find same stem in the same folder
+                src_p = Path(src)
+                for f in (self.report or {}).get("files") or []:
+                    p = Path(str(f.get("path", "")))
+                    if (os.path.normcase(str(p.parent)) == os.path.normcase(str(src_p.parent))
+                            and p.stem == src_p.stem and p.is_file()):
+                        target = str(p)
+                        break
+            selected = False
+            if target:
+                # If the cut file has no remaining long gaps it is hidden by default;
+                # show all files so the user still sees the edited file selected.
+                selected = self._select_file_by_path(target)
+                if not selected and not self.show_all_cb.isChecked():
+                    self.show_all_cb.setChecked(True)
+                    selected = self._select_file_by_path(target)
+            self.progress.setRange(0, 1)
+            self.progress.setValue(1)
+            name = os.path.basename(target or src)
+            msg = (f"حذف انجام شد: «{name}» کوتاه شد؛ نسخه قبلی با پسوند .old در همان پوشه نگه داشته شد "
+                   "و title و artist فایل جدید تنظیم شد.")
+            if target and not selected:
+                msg += " (فایل در گزارش فعلی نیامد؛ یک بار دیگر «شروع بررسی» را بزنید.)"
+            self.status_label.setText(msg)
+        else:
+            self.progress.setRange(0, 1)
+            self.progress.setValue(0)
+            if cancelled:
+                self.load_report()
+                self.status_label.setText(
+                    "حذف متوقف شد. نسخه اصلی دست‌نخورده است (یا اگر تغییر نام داده بود، با پسوند .old در همان "
+                    "پوشه است). اگر فایل جدید ساخته شده، یک بار دیگر «شروع بررسی» را بزنید تا گزارش به‌روز شود.")
+            else:
+                # Leave the report table and ticked gaps untouched so the user can retry.
+                self.status_label.setText(
+                    f"حذف با خطا تمام شد (کد خروج {exit_code}). جزئیات را در تب «گزارش اجرا» ببینید.")
+                self.tabs.setCurrentWidget(self.tab_log)
+        self._save_settings()
 
     # ------------------------------------------------------------- actions
     def play_gap(self, path: str, start: float) -> None:
@@ -1235,9 +1501,10 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         if self.running and self.proc is not None:
+            what = "حذف بازه‌ها" if self.proc_mode == "cut" else "بررسی"
             ans = QMessageBox.question(
-                self, "بررسی در حال اجراست",
-                "بررسی هنوز تمام نشده است. بستن پنجره آن را متوقف می‌کند.\nآیا ببندم؟",
+                self, f"{what} در حال اجراست",
+                f"{what} هنوز تمام نشده است. بستن پنجره آن را متوقف می‌کند.\nآیا ببندم؟",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if ans != QMessageBox.Yes:
                 event.ignore()

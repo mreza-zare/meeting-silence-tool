@@ -13,6 +13,7 @@ import tempfile
 import time
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 from st_core import (
     CACHE_DIR,
@@ -20,17 +21,21 @@ from st_core import (
     LOGS_DIR,
     OUTPUT_DIR,
     REPORTS_DIR,
+    analyze_file,
     append_log,
     build_plan,
     cache_path_for,
+    cache_valid,
     ensure_dirs,
     find_bin,
     fmt_hms,
     keep_segments,
     load_all_cache,
+    load_cache_entry,
     natural_key,
     probe_media,
     read_json,
+    save_cache_entry,
     split_root,
     write_json,
 )
@@ -41,6 +46,85 @@ def append_cut_log(record: dict) -> None:
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     with open(LOGS_DIR / "cut_log.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def unique_old_path(src: str) -> Path:
+    """Backup path for the untouched original: name.ext.old (name.ext.old2, ... if taken)."""
+    base = str(src) + ".old"
+    cand = Path(base)
+    n = 2
+    while cand.exists():
+        cand = Path(f"{base}{n}")
+        n += 1
+    return cand
+
+
+def parse_gap_indices(text: str, count: int) -> list[int]:
+    """Parse a comma-separated list of 1-based gap numbers (duplicates ignored)."""
+    out = []
+    for part in str(text).replace(" ", "").split(","):
+        if not part:
+            continue
+        try:
+            n = int(part)
+        except ValueError:
+            raise ValueError(f"invalid gap number {part!r}; use numbers like 1,3")
+        if n < 1 or n > count:
+            raise ValueError(f"gap {n} is out of range 1..{count}")
+        if n not in out:
+            out.append(n)
+    if not out:
+        raise ValueError("no gaps selected")
+    return sorted(out)
+
+
+def _metadata_args(metadata: dict | None) -> list[str]:
+    out: list[str] = []
+    for key, val in (metadata or {}).items():
+        if val is not None and str(val) != "":
+            out += ["-metadata", f"{key}={val}"]
+    return out
+
+
+def _retire_cache(src: str) -> None:
+    """Move the analysis cache of a replaced in-place source to cache/cut_done."""
+    cpath = cache_path_for(src)
+    if cpath.is_file():
+        CUT_DONE_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            os.replace(cpath, CUT_DONE_DIR / cpath.name)
+        except OSError:
+            pass
+
+
+def _install_output(tmp: Path, src: str, target: Path, in_place: bool,
+                    replace_mode: str | None) -> tuple[Path | None, str]:
+    """Move the verified temp output into place; returns (backup_path, error)."""
+    if replace_mode == "backup_old":
+        backup = unique_old_path(src)
+        try:
+            os.replace(src, backup)
+        except OSError as exc:
+            return None, f"could not rename the original to {backup.name}: {exc}"
+        try:
+            os.replace(tmp, target)
+        except OSError as exc:
+            try:
+                os.replace(backup, src)
+            except OSError:
+                pass
+            return None, f"could not move the new file into place: {exc}"
+        return backup, ""
+    try:
+        os.replace(tmp, target)
+    except OSError as exc:
+        return None, f"could not move the new file into place: {exc}"
+    if in_place and Path(src) != target:
+        try:
+            os.remove(src)
+        except OSError:
+            pass
+    return None, ""
 
 
 def nvenc_available() -> bool:
@@ -245,7 +329,9 @@ def _best_alt_scratch_free(target_path, exclude_drive: str | None = None) -> int
     return best
 
 
-def cut_one_exact(entry: dict, plan: dict, args, encoder: str) -> dict:
+def cut_one_exact(entry: dict, plan: dict, args, encoder: str, *,
+                  target: Path | None = None, replace_mode: str | None = None,
+                  metadata: dict | None = None) -> dict:
     src = entry["path"]
     duration = float(entry["duration"])
     segs = keep_segments(duration, plan["cuts"])
@@ -257,15 +343,16 @@ def cut_one_exact(entry: dict, plan: dict, args, encoder: str) -> dict:
     factor = 1.25 if spec["kind"] == "video" else 1.08
     est_out = max(512 * 1024, int(src_size * (expected_keep / max(duration, 1.0)) * factor))
 
-    if args.in_place:
-        src_ext = os.path.splitext(src)[1].lower()
-        target = Path(src).with_suffix(spec["ext"]) if spec["ext"] != src_ext else Path(src)
-        if target != Path(src) and target.exists():
-            return {"status": "fail", "error": f"target already exists: {target}"}
-    else:
-        target = mirrored_target(src, str(args.out_dir), spec["ext"])
-        if target.exists() and not args.overwrite:
-            return {"status": "skip_existing", "target": str(target)}
+    if target is None:
+        if args.in_place:
+            src_ext = os.path.splitext(src)[1].lower()
+            target = Path(src).with_suffix(spec["ext"]) if spec["ext"] != src_ext else Path(src)
+            if target != Path(src) and target.exists():
+                return {"status": "fail", "error": f"target already exists: {target}"}
+        else:
+            target = mirrored_target(src, str(args.out_dir), spec["ext"])
+            if target.exists() and not args.overwrite:
+                return {"status": "skip_existing", "target": str(target)}
 
     free = _free_bytes(target.parent)
     if free < est_out * 1.15 + 200 * 1024 * 1024:
@@ -290,6 +377,7 @@ def cut_one_exact(entry: dict, plan: dict, args, encoder: str) -> dict:
         else:
             cmd += ["-map", "[aout]"]
         cmd += ["-map_metadata", "0", "-map_chapters", "-1"]
+        cmd += _metadata_args(metadata)
         cmd += encode_args(spec, encoder, args.quality)
         if spec["ext"] in (".mp4", ".m4a", ".mov"):
             cmd += ["-movflags", "+faststart"]
@@ -308,26 +396,16 @@ def cut_one_exact(entry: dict, plan: dict, args, encoder: str) -> dict:
             return {"status": "fail", "error": f"verification failed: {msg}"}
 
         out_size = tmp.stat().st_size
-        os.replace(tmp, target)
-        if args.in_place and Path(src) != target:
-            # e.g. .aac -> .m4a: the original file has a different extension
-            try:
-                os.remove(src)
-            except OSError:
-                pass
+        backup, install_err = _install_output(tmp, src, target, bool(args.in_place), replace_mode)
+        if install_err:
+            return {"status": "fail", "error": install_err}
         if args.in_place:
-            cpath = cache_path_for(src)
-            if cpath.is_file():
-                CUT_DONE_DIR.mkdir(parents=True, exist_ok=True)
-                dst = CUT_DONE_DIR / cpath.name
-                try:
-                    os.replace(cpath, dst)
-                except OSError:
-                    pass
+            _retire_cache(src)
         elapsed = time.time() - started
         record = {
             "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "mode": "in_place" if args.in_place else "out_dir",
+            "mode": ("in_place" if args.in_place else "out_dir")
+                    + ("+backup_old" if replace_mode == "backup_old" else ""),
             "source": src,
             "target": str(target),
             "duration_before": duration,
@@ -344,11 +422,18 @@ def cut_one_exact(entry: dict, plan: dict, args, encoder: str) -> dict:
             "elapsed_sec": round(elapsed, 1),
             "out_duration_probe": round(out_dur, 3),
         }
+        if backup is not None:
+            record["backup"] = str(backup)
+        if metadata:
+            record["metadata"] = dict(metadata)
         append_cut_log(record)
-        return {
+        result = {
             "status": "ok", "target": str(target), "out_dur": out_dur, "out_size": out_size,
             "elapsed": elapsed, "expected_keep": expected_keep,
         }
+        if backup is not None:
+            result["backup"] = str(backup)
+        return result
     except Exception as exc:  # noqa: BLE001
         return {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
     finally:
@@ -446,7 +531,8 @@ def _segment_list_text(seg_paths) -> str:
     return "\n".join(lines) + "\n"
 
 
-def cut_one_smart(entry: dict, plan: dict, args, spec: dict, target: Path) -> dict:
+def cut_one_smart(entry: dict, plan: dict, args, spec: dict, target: Path, *,
+                  replace_mode: str | None = None, metadata: dict | None = None) -> dict:
     """Lossless stream-copy cut aligned to video keyframes (fast, no generation loss)."""
     if not args.in_place and target.exists() and not args.overwrite:
         return {"status": "skip_existing", "target": str(target)}
@@ -552,6 +638,7 @@ def cut_one_smart(entry: dict, plan: dict, args, spec: dict, target: Path) -> di
             "-map", "0:v:0?", "-map", "0:a:0?",
             "-c", "copy", "-map_metadata", "-1", "-map_chapters", "-1",
         ]
+        cmd += _metadata_args(metadata)
         if spec["ext"] in (".mp4", ".m4a", ".mov"):
             cmd += ["-movflags", "+faststart"]
         elif spec["ext"] == ".mkv":
@@ -565,25 +652,16 @@ def cut_one_smart(entry: dict, plan: dict, args, spec: dict, target: Path) -> di
         if not ok:
             return {"status": "fallback", "error": f"verification failed: {msg}"}
         out_size = tmp_out.stat().st_size
-        os.replace(tmp_out, target)
-        if args.in_place and Path(src) != target:
-            # container extension changed (e.g. .mov -> .mp4); remove the old file
-            try:
-                os.remove(src)
-            except OSError:
-                pass
+        backup, install_err = _install_output(tmp_out, src, target, bool(args.in_place), replace_mode)
+        if install_err:
+            return {"status": "fail", "error": install_err}
         if args.in_place:
-            cpath = cache_path_for(src)
-            if cpath.is_file():
-                CUT_DONE_DIR.mkdir(parents=True, exist_ok=True)
-                try:
-                    os.replace(cpath, CUT_DONE_DIR / cpath.name)
-                except OSError:
-                    pass
+            _retire_cache(src)
         elapsed = time.time() - started
         record = {
             "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "mode": ("in_place" if args.in_place else "out_dir") + "+smart_copy",
+            "mode": ("in_place" if args.in_place else "out_dir") + "+smart_copy"
+                    + ("+backup_old" if replace_mode == "backup_old" else ""),
             "source": src,
             "target": str(target),
             "duration_before": duration,
@@ -602,12 +680,19 @@ def cut_one_smart(entry: dict, plan: dict, args, spec: dict, target: Path) -> di
             "elapsed_sec": round(elapsed, 1),
             "out_duration_probe": round(out_dur, 3),
         }
+        if backup is not None:
+            record["backup"] = str(backup)
+        if metadata:
+            record["metadata"] = dict(metadata)
         append_cut_log(record)
-        return {
+        result = {
             "status": "ok", "target": str(target), "out_dur": out_dur, "out_size": out_size,
             "elapsed": elapsed, "expected_keep": smart_total, "smart": True,
             "extra_kept": round(smart_total - plan["keep_seconds"], 2),
         }
+        if backup is not None:
+            result["backup"] = str(backup)
+        return result
     finally:
         if workdir is not None:
             shutil.rmtree(workdir, ignore_errors=True)
@@ -623,14 +708,20 @@ def cut_one_smart(entry: dict, plan: dict, args, spec: dict, target: Path) -> di
             pass
 
 
-def cut_one(entry: dict, plan: dict, args, encoder: str) -> dict:
-    spec, target = _task_target(entry, args)
+def cut_one(entry: dict, plan: dict, args, encoder: str, *,
+            target: Path | None = None, replace_mode: str | None = None,
+            metadata: dict | None = None) -> dict:
+    spec = output_spec(entry)
+    if target is None:
+        spec, target = _task_target(entry, args)
     if getattr(args, "mode", "smart") == "smart" and spec["kind"] == "video":
-        res = cut_one_smart(entry, plan, args, spec, target)
+        res = cut_one_smart(entry, plan, args, spec, target,
+                            replace_mode=replace_mode, metadata=metadata)
         if res.get("status") != "fallback":
             return res
         print(f"  [smart copy unavailable -> exact re-encode] {res.get('error')}")
-    return cut_one_exact(entry, plan, args, encoder)
+    return cut_one_exact(entry, plan, args, encoder, target=target,
+                         replace_mode=replace_mode, metadata=metadata)
 
 
 def run_cut_command(args) -> int:
@@ -826,3 +917,117 @@ def run_cut_command(args) -> int:
         except Exception as exc:  # noqa: BLE001
             print(f"[warn] could not rebuild report: {exc}")
     return 1 if failures else 0
+
+
+def run_cut_gaps_command(args) -> int:
+    """Remove chosen gaps from one scanned file.
+
+    The untouched original is renamed to <name>.old (.old2, ... if taken), the
+    new file keeps the original name with title/artist metadata set to the file
+    stem, and the new file is re-analyzed so reports show its remaining gaps.
+    """
+    ensure_dirs()
+    src = os.path.abspath(args.path)
+    if not os.path.isfile(src):
+        print(f"ERROR: file not found: {src}")
+        return 2
+    entry = load_cache_entry(src)
+    if not isinstance(entry, dict) or not entry.get("ok"):
+        print("ERROR: no scan result for this file. Run 'scan' first.")
+        return 2
+    thr = float((entry.get("params") or {}).get("threshold", 0.5))
+    if not cache_valid(entry, src, os.stat(src), thr):
+        print("ERROR: the scan result for this file is outdated (file changed). Run 'scan' again first.")
+        return 2
+    plan = build_plan(entry, args.min_silence, args.pad, args.max_gap_peak_db)
+    notes = plan["notes"]
+    if not notes:
+        print(f"ERROR: this file has no silence gap of {fmt_hms(args.min_silence)} or more "
+              "with the current settings.")
+        return 2
+    try:
+        picks = parse_gap_indices(args.gaps, len(notes))
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 2
+    picked = [notes[i - 1] for i in picks]
+    blocked = [i for i, n in zip(picks, picked) if not n.get("cut")]
+    if blocked:
+        print("ERROR: gap(s) " + ", ".join(str(i) for i in blocked)
+              + " cannot be cut (protected or too short).")
+        return 2
+    if plan["status"] != "ok":
+        print(f"ERROR: this file has no cuttable silence (status: {plan['status']}).")
+        return 2
+    cuts = sorted([[n["cut_start"], n["cut_end"]] for n in picked])
+    duration = float(entry["duration"])
+    segs = keep_segments(duration, cuts)
+    if not segs:
+        print("ERROR: nothing would be left after cutting the selected gaps.")
+        return 2
+
+    cut_s = sum(b - a for a, b in cuts)
+    keep_s = max(0.0, duration - cut_s)
+    spec = output_spec(entry)
+    src_ext = os.path.splitext(src)[1].lower()
+    target = Path(src) if src_ext == spec["ext"] else Path(src).with_suffix(spec["ext"])
+    if target != Path(src) and target.exists():
+        print(f"ERROR: target already exists: {target}")
+        return 2
+    stem = Path(src).stem
+    metadata = {"title": stem, "artist": stem}
+
+    print(f"File: {src}")
+    print(f"Selected gaps: {', '.join(str(i) for i in picks)} | cut {fmt_hms(cut_s)} | "
+          f"duration {fmt_hms(duration)} -> {fmt_hms(keep_s)}")
+    if getattr(args, "dry_run", False):
+        print(f"Would keep the old file as: {unique_old_path(src)}")
+        print(f"Would write the new file: {target} (title/artist: {stem})")
+        print("Dry run only: nothing was modified.")
+        return 0
+
+    sel_plan = {
+        "status": "ok", "duration": round(duration, 3), "notes": notes, "cuts": cuts,
+        "cut_seconds": round(cut_s, 3), "keep_seconds": round(keep_s, 3),
+        "speech_seconds": plan.get("speech_seconds", 0.0),
+        "cut_pct": round(100.0 * cut_s / duration, 2) if duration else 0.0,
+        "gaps_count": len(notes),
+    }
+    cut_args = SimpleNamespace(
+        in_place=True, out_dir=None, overwrite=True, quality=args.quality,
+        mode=args.mode, min_silence=args.min_silence, pad=args.pad,
+        max_gap_peak_db=args.max_gap_peak_db,
+    )
+    encoder = resolve_encoder(args.encoder) if spec["kind"] == "video" else "x264"
+    mode_label = args.mode if spec["kind"] == "video" else "exact (audio)"
+    print(f"Mode: {mode_label}", flush=True)
+    res = cut_one(entry, sel_plan, cut_args, encoder, target=target,
+                  replace_mode="backup_old", metadata=metadata)
+    if res.get("status") != "ok":
+        err = res.get("error", res.get("status"))
+        print(f"FAILED: {err}")
+        append_log("cut_run.log", f"FAIL {src} (gaps {picks}): {err}")
+        return 1
+    backup = res.get("backup") or str(unique_old_path(src))
+    print(f"OK in {res['elapsed']:.1f}s -> {target} ({res['out_size'] / 1e6:.1f} MB, "
+          f"{fmt_hms(res['out_dur'])})")
+    print(f"Old file kept as: {backup}")
+    print(f"Metadata: title={stem!r}, artist={stem!r}")
+    append_log("cut_run.log",
+               f"OK {src} -> {target} (selected gaps {picks}, backup {backup})")
+
+    if not getattr(args, "no_rescan", False):
+        print(f"Re-analyzing updated file: {target}", flush=True)
+        new_entry = analyze_file(str(target), {"threshold": thr})
+        if new_entry.get("ok"):
+            save_cache_entry(new_entry)
+            print(f"Updated analysis saved ({fmt_hms(new_entry['duration'])}).")
+        else:
+            print(f"[warn] could not analyze the updated file: {new_entry.get('error')}")
+    try:
+        from st_report import generate_report
+        stats = generate_report(args.min_silence, args.pad, args.max_gap_peak_db, thr)
+        print(f"Report rebuilt: {REPORTS_DIR / 'report.html'} ({stats['total_files']} files)")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] report rebuild failed: {exc}")
+    return 0

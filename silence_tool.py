@@ -6,15 +6,17 @@ Detect long no-speech sections (default: 10 minutes or longer) in Google Meet
 recordings with Silero VAD, write reports, and cut those sections out later.
 
 Commands:
-  scan    analyze media files, save cache, build reports
-  report  rebuild reports from the existing cache
-  cut     remove the long silent sections (in-place or into an output folder)
+  scan      analyze media files, save cache, build reports
+  report    rebuild reports from the existing cache
+  cut       remove the long silent sections (in-place or into an output folder)
+  cut-gaps  remove chosen gaps from one file, keep the old one as .old, set title/artist
 
 Examples:
   python silence_tool.py scan
   python silence_tool.py report --min-silence 10m
   python silence_tool.py cut --dry-run
   python silence_tool.py cut --in-place --limit 2
+  python silence_tool.py cut-gaps "D:\\Meetings\\clip.mp4" --gaps 1,3
 """
 from __future__ import annotations
 
@@ -232,6 +234,11 @@ def cmd_cut(args) -> int:
     return run_cut_command(args)
 
 
+def cmd_cut_gaps(args) -> int:
+    from st_cut import run_cut_gaps_command
+    return run_cut_gaps_command(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="silence_tool.py",
@@ -271,6 +278,23 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--overwrite", action="store_true", help="overwrite existing outputs in --out mode")
     add_common(cp)
     cp.set_defaults(func=cmd_cut)
+
+    gp = sub.add_parser(
+        "cut-gaps",
+        help="remove chosen gaps from one scanned file; keep the old file as .old and set title/artist")
+    gp.add_argument("path", help="media file to edit (must already be scanned)")
+    gp.add_argument("--gaps", required=True,
+                    help="comma-separated 1-based gap numbers from the report, e.g. 1,3")
+    gp.add_argument("--dry-run", action="store_true", help="show what would be removed without touching the file")
+    gp.add_argument("--no-rescan", action="store_true", help="do not re-analyze the new file after cutting")
+    gp.add_argument("--mode", choices=["smart", "exact"], default="smart",
+                    help="smart = lossless stream copy aligned to keyframes (default); exact = re-encode for exact cut points")
+    gp.add_argument("--encoder", choices=["auto", "nvenc", "x264"], default="auto",
+                    help="video encoder for exact mode / fallback (default: auto -> nvenc if available)")
+    gp.add_argument("--quality", type=int, default=21,
+                    help="x264 CRF / NVENC CQ, lower = better quality (default 21)")
+    add_common(gp)
+    gp.set_defaults(func=cmd_cut_gaps)
     return p
 
 
