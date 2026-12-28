@@ -15,6 +15,7 @@ A Windows desktop and CLI tool for recorded Google Meet sessions and common audi
 - **Selective gap removal (`cut-gaps`):** Removes only the 1-based gap numbers from a single scanned file (video or audio, e.g., `--gaps 1,3`); keeps the untouched original as `.old` (`.old2`, `.old3`, …) in the same folder; writes the new file with the original name and `title`/`artist` set to the filename stem; re-analyzes the new file and rebuilds the report (skippable via `--no-rescan`); records `backup` and `metadata` in `cut_log.jsonl`.
 - **Video cut modes:** `smart` (default) performs lossless keyframe-aligned stream copy via direct `concat`; `exact` re-encodes with NVENC or x264.
 - **Audio files:** Always cut accurately by re-encoding (MP3 → MP3, AAC/others → `.m4a`).
+- **MCP server (`mcp_server.py`):** English stdio MCP server exposing 10 tools (`get_status`, `discover_media`, `scan_media`, `rebuild_report`, `list_results`, `get_file_gaps`, `preview_cut`, `cut_silence`, `cut_gaps`, `get_logs`) for AI agents, with safe dry-run defaults on mutating cut tools (`confirm=False` / `dry_run=True`).
 - **Quick-run scripts:** `1_scan_all.bat` (scan), `2_cut_preview.bat` (dry-run), `3_cut_inplace.bat` (in-place cut with confirmation).
 
 ## Core Workflows

@@ -358,6 +358,115 @@ class SmokeTests(unittest.TestCase):
                 settings.remove("theme")
         _ = app  # keep ref alive during test
 
+    def test_mcp_server_tools_and_stdio_handshake(self) -> None:
+        import mcp_server
+
+        media_dir = self.work / "mcp_media"
+        media_dir.mkdir()
+        clip = media_dir / "sample.mp4"
+        clip.write_bytes(b"0" * 64)
+        st = os.stat(clip)
+        st_core.save_cache_entry({
+            "v": st_core.CACHE_VERSION, "ok": True, "key": st_core.cache_key(str(clip)),
+            "path": str(clip), "size": st.st_size, "mtime": round(st.st_mtime, 3),
+            "params": {"threshold": 0.5, "dead_db": st_core.DEAD_DB},
+            "duration": 1200.0, "has_video": True, "has_audio": True,
+            "video_codec": "h264", "audio_codec": "aac", "width": 640, "height": 360,
+            "fps": 24.0, "audio_bitrate": 128000, "noise_floor_db": -60.0,
+            "speech_intervals": [[0.0, 200.0], [800.0, 1200.0]], "speech_seconds": 600.0,
+            "gaps": [[200.0, 800.0, -70.0, -60.0]],
+        })
+        st_report.generate_report(300.0, 0.4, lang="en")
+
+        status = mcp_server.get_status(check_nvenc=False)
+        self.assertTrue(status["model_exists"])
+        self.assertEqual(status["defaults"]["min_silence_seconds"], 300.0)
+        self.assertEqual(status["cached_files"], 1)
+
+        disc = mcp_server.discover_media([str(media_dir)])
+        self.assertTrue(disc["ok"])
+        self.assertEqual(disc["total_files"], 1)
+        self.assertEqual(disc["cached_count"], 1)
+
+        listed = mcp_server.list_results(status="ok", include_gaps=True)
+        self.assertTrue(listed["ok"])
+        self.assertEqual(listed["total_matching"], 1)
+        self.assertEqual(listed["files"][0]["gaps"][0]["index"], 1)
+
+        gaps = mcp_server.get_file_gaps(str(clip))
+        self.assertTrue(gaps["ok"])
+        self.assertTrue(gaps["cache_fresh"])
+        self.assertEqual(len(gaps["gaps"]), 1)
+
+        logs = mcp_server.get_logs("errors")
+        self.assertEqual(logs["total"], 0)
+
+        with self.assertRaises(ValueError):
+            mcp_server._build_cut_cmd(
+                in_place=True, out_dir=str(self.work / "x"), dry_run=True, mode="smart",
+                encoder="auto", quality=21, only=None, limit=0, overwrite=False,
+                workers=0, min_silence="5m", pad="0.4", max_gap_peak_db=None, lang="en",
+            )
+        with self.assertRaises(ValueError):
+            mcp_server.cut_gaps(str(clip), gaps=[0], dry_run=True)
+
+        # End-to-end stdio JSON-RPC handshake over real pipes.
+        proc = subprocess.Popen(
+            [sys.executable, "-u", str(REPO / "mcp_server.py")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=str(REPO), text=True, encoding="utf-8",
+        )
+        try:
+            def send(msg: dict) -> None:
+                assert proc.stdin is not None
+                proc.stdin.write(json.dumps(msg) + "\n")
+                proc.stdin.flush()
+
+            def recv() -> dict:
+                assert proc.stdout is not None
+                line = proc.stdout.readline()
+                self.assertTrue(line, "unexpected EOF from mcp_server")
+                return json.loads(line)
+
+            send({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "smoke-test", "version": "1.0"},
+                },
+            })
+            init_resp = recv()
+            self.assertEqual(init_resp["id"], 1)
+            self.assertEqual(init_resp["result"]["serverInfo"]["name"], "meeting-silence-tool")
+
+            send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            list_resp = recv()
+            names = {t["name"] for t in list_resp["result"]["tools"]}
+            expected = {
+                "get_status", "discover_media", "scan_media", "rebuild_report",
+                "list_results", "get_file_gaps", "preview_cut", "cut_silence",
+                "cut_gaps", "get_logs",
+            }
+            self.assertEqual(names, expected)
+
+            send({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "get_status", "arguments": {"check_nvenc": False}},
+            })
+            call_resp = recv()
+            self.assertFalse(call_resp["result"].get("isError", False))
+            payload = json.loads(call_resp["result"]["content"][0]["text"])
+            self.assertTrue(payload["model_exists"])
+        finally:
+            if proc.stdin:
+                proc.stdin.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
 
 if __name__ == "__main__":
     unittest.main()

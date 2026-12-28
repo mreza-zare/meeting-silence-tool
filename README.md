@@ -34,7 +34,7 @@ This README is the user and operations guide. The full documentation map is in [
 
 | Component | Role |
 |---|---|
-| Python 3.10+ with `numpy`, `onnxruntime`, and `PyQt5` (for the GUI) | Silero VAD on CPU and the desktop GUI |
+| Python 3.10+ with `numpy`, `onnxruntime`, `PyQt5` (GUI), and `mcp` (MCP server) | Silero VAD on CPU, desktop GUI, and AI-agent MCP stdio server |
 | `ffmpeg` and `ffprobe` (in `PATH` or `FFMPEG`/`FFPROBE` env vars) | Media probing, audio extraction, and cutting |
 | NVENC-capable GPU (optional) | Only for `exact` mode / fallback; otherwise `libx264` is used |
 | `silero_vad.onnx` (included in the tool folder) | Local Silero VAD model (MIT license); offline |
@@ -181,6 +181,38 @@ python silence_tool.py report --min-silence 15m
 python silence_tool.py report --min-silence 10m --max-gap-peak-db -20 --lang fa
 ```
 
+## MCP Server (AI Agents)
+
+`mcp_server.py` provides a stdio MCP server (powered by the installed `mcp` SDK) so AI agents (Claude Desktop, Cursor, Antigravity, Codex, etc.) can scan, inspect, preview, and cut silence safely without touching CLI flags manually. It wraps `silence_tool.py` in isolated subprocesses (no stdout interference, zero duplicated VAD/cut logic).
+
+Example stdio MCP configuration (replace with your local path):
+
+```json
+{
+  "mcpServers": {
+    "meeting-silence-tool": {
+      "command": "python",
+      "args": ["C:\\path\\to\\meeting-silence-tool\\mcp_server.py"]
+    }
+  }
+}
+```
+
+Available tools:
+
+| Tool | Purpose |
+|---|---|
+| `get_status` | Environment check (`ffmpeg`, `ffprobe`, VAD model, optional `check_nvenc`), CPU/RAM, defaults, and report summary |
+| `discover_media` | List scannable files in given paths (or `MEETING_SILENCE_ROOTS`) and whether each is cached |
+| `scan_media` | Run Silero VAD scan, update cache, and rebuild reports (`min_silence="5m"`, `workers=0` auto, `lang="en"`) |
+| `rebuild_report` | Rebuild HTML/JSON/CSV reports from existing cache without rescanning |
+| `list_results` | Filter and paginate `reports/report.json` (`folder`, `status`, `search`, `include_gaps`) |
+| `get_file_gaps` | Inspect one file's cache freshness, media specs, and 1-based gap indices |
+| `preview_cut` | Safe dry-run preview of batch cutting (`reports/cut_plan.csv`) |
+| `cut_silence` | Batch cut with safety gate (`confirm=False` runs a dry-run preview; pass `confirm=True` to execute) |
+| `cut_gaps` | Single-file selective gap removal keeping `.old` backup and setting `title`/`artist` (`dry_run=True` by default) |
+| `get_logs` | Read recent `cut_log.jsonl` records, `cut_run.log`/`scan.log` lines, or `scan_errors.json` |
+
 ## Project Layout
 
 ```
@@ -188,6 +220,7 @@ meeting-silence-tool\
 ├─ MeetingSilenceTool.exe   Desktop GUI launcher (double-click)
 ├─ app.ico                  Application icon
 ├─ silence_tool.py          CLI entry point (scan / report / cut / cut-gaps)
+├─ mcp_server.py            MCP stdio server exposing 10 typed tools to AI agents
 ├─ st_i18n.py               Lightweight i18n (en default / fa / ar) and RTL/LTR helpers
 ├─ st_core.py               Silero VAD analysis, cache, plan calculation
 ├─ st_report.py             HTML / CSV / JSON report generation

@@ -9,6 +9,7 @@ The tool is a local Python CLI (no network service or database) structured into 
 | Component | Responsibility |
 |---|---|
 | `silence_tool.py` | CLI entry point: `scan`, `report`, `cut`, `cut-gaps`; argument definitions (including `--lang {en,fa,ar}` and `--workers`), `parse_seconds`, `ProcessPoolExecutor` scheduling, cache validation, error tracking |
+| `mcp_server.py` | Thin English MCP stdio server (`FastMCP` from `mcp` SDK) exposing 10 typed tools; read-only queries reuse `st_core` directly, while CLI commands run in isolated subprocesses (`stdin=DEVNULL`, captured output) so JSON-RPC stdio stays clean |
 | `st_i18n.py` | Lightweight stdlib localization for `en` (default/primary), `fa`, and `ar`, plus `RTL`/`LTR` helpers shared by CLI reports and GUI |
 | `st_core.py` | Constants and paths; media discovery (`discover`, `MEDIA_EXTS`); `probe_media` via `ffprobe`; Silero VAD ONNX analysis; cache and validation; `build_plan` and `keep_segments` |
 | `st_report.py` | `collect_items`, plan generation from cache, writing `report.html` (in `--lang`), `silence_summary.csv`, `silence_intervals.csv`, and `report.json` |
