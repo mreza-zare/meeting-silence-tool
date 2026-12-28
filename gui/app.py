@@ -32,7 +32,7 @@ from PyQt5.QtWidgets import (  # noqa: E402
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QSpinBox, QSplitter, QStackedWidget, QStyle,
-    QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QStyledItemDelegate, QTabBar, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 SCRIPT = APP_DIR / "silence_tool.py"
@@ -123,9 +123,10 @@ QPushButton#playBtn:hover {{ background: {c['play_hover']}; }}
 QProgressBar {{ border: none; background: {c['border_soft']}; border-radius: 6px; min-height: 12px; max-height: 12px; }}
 QProgressBar::chunk {{ background: {c['accent_hover']}; border-radius: 6px; }}
 QTabWidget::pane {{ border: 1px solid {c['border_soft']}; border-radius: 12px; background: {c['surface']}; top: -1px; }}
-QTabBar::tab {{ padding: 8px 20px; margin-inline-end: 4px; border: 1px solid transparent; border-top-left-radius: 8px; border-top-right-radius: 8px; color: {c['muted']}; background: transparent; }}
+QTabBar {{ border: none; background: transparent; }}
+QTabBar::tab {{ padding: 8px 0px; margin-right: 4px; border: 1px solid transparent; border-top-left-radius: 8px; border-top-right-radius: 8px; color: {c['muted']}; background: transparent; font-weight: 700; }}
 QTabBar::tab:hover {{ color: {c['stat_val']}; }}
-QTabBar::tab:selected {{ background: {c['surface']}; border-color: {c['border_soft']}; border-bottom-color: {c['surface']}; color: {c['stat_val']}; font-weight: 700; }}
+QTabBar::tab:selected {{ background: {c['surface']}; border-color: {c['border_soft']}; border-bottom-color: {c['surface']}; color: {c['stat_val']}; }}
 QTableWidget {{ background: {c['surface']}; color: {c['ink']}; border: none; gridline-color: {c['border_soft']}; alternate-background-color: {c['surface_alt']}; selection-background-color: {c['sel_bg']}; selection-color: {c['sel_fg']}; outline: 0; }}
 QTableWidget::item {{ padding: 4px 6px; color: {c['ink']}; }}
 QTableWidget::indicator {{ width: 16px; height: 16px; border: 1px solid {c['border']}; border-radius: 4px; background: {c['input_bg']}; }}
@@ -140,6 +141,17 @@ QScrollBar:vertical {{ background: {c['surface']}; width: 10px; border: none; }}
 QScrollBar::handle:vertical {{ background: {c['border']}; border-radius: 5px; min-height: 24px; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 """
+
+
+class _PaddedTabBar(QTabBar):
+    """Size tabs from the real shaped text width so Qt5 QSS never clips bold or RTL labels."""
+    def tabSizeHint(self, index: int):
+        sz = super().tabSizeHint(index)
+        text = self.tabText(index)
+        w = self.fontMetrics().horizontalAdvance(text) + 44
+        sz.setWidth(max(sz.width(), w, 96))
+        sz.setHeight(max(sz.height(), 36))
+        return sz
 
 
 class _ComboPopupDelegate(QStyledItemDelegate):
@@ -730,6 +742,14 @@ class MainWindow(QMainWindow):
 
         # Tabs
         self.tabs = QTabWidget()
+        self.tabs.setTabBar(_PaddedTabBar(self.tabs))
+        tab_font = QFont("Segoe UI")
+        tab_font.setPixelSize(13)
+        tab_font.setBold(True)
+        self.tabs.tabBar().setFont(tab_font)
+        self.tabs.tabBar().setDrawBase(False)
+        self.tabs.tabBar().setElideMode(Qt.ElideNone)
+        self.tabs.tabBar().setExpanding(False)
         outer.addWidget(self.tabs, 1)
         self.tab_inputs = self._build_input_files_tab()
         self.tab_results = self._build_results_tab()
