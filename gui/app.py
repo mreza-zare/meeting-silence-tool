@@ -167,42 +167,103 @@ def _candidate_exe(cands, names: tuple[str, ...]) -> str | None:
     return None
 
 
-def resolve_player() -> tuple[str, str] | None:
-    """Pick a media player that can start at a given time: VLC first, then ffplay.
+def _windows_registry_vlc_candidates() -> list[str]:
+    """VLC paths recorded by its Windows installer (InstallDir, App Paths)."""
+    cands: list[str] = []
+    try:
+        import winreg
+    except ImportError:
+        return cands
+    for root, sub in (
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\VideoLAN\VLC"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\VideoLAN\VLC"),
+        (winreg.HKEY_CURRENT_USER, r"Software\VideoLAN\VLC"),
+    ):
+        try:
+            with winreg.OpenKey(root, sub) as key:
+                for name in ("InstallDir", ""):
+                    try:
+                        val, _ = winreg.QueryValueEx(key, name)
+                    except OSError:
+                        continue
+                    if isinstance(val, str) and val.strip():
+                        cands.append(val)
+        except OSError:
+            pass
+    app_paths = r"Microsoft\Windows\CurrentVersion\App Paths\vlc.exe"
+    for root, sub in (
+        (winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\" + app_paths),
+        (winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\" + app_paths),
+        (winreg.HKEY_CURRENT_USER, "Software\\" + app_paths),
+    ):
+        try:
+            with winreg.OpenKey(root, sub) as key:
+                for name in ("", "Path"):
+                    try:
+                        val, _ = winreg.QueryValueEx(key, name)
+                    except OSError:
+                        continue
+                    if isinstance(val, str) and val.strip():
+                        cands.append(val)
+        except OSError:
+            pass
+    return cands
 
-    Returns (kind, executable), or None when neither is available (the caller
-    then falls back to the system default handler, which cannot seek).
-    Overrides: VLC_PATH (exe or folder) and FFPLAY (exe).
-    """
-    vlc_cands = [os.environ.get("VLC_PATH") or os.environ.get("MEETING_SILENCE_VLC") or "",
-                 shutil.which("vlc") or ""]
+
+def _windows_drive_vlc_candidates() -> list[str]:
+    """VLC folders on fixed drives (portable or relocated installs)."""
+    cands: list[str] = []
+    try:
+        import ctypes
+        get_type = ctypes.windll.kernel32.GetDriveTypeW
+        get_type.argtypes = [ctypes.c_wchar_p]
+        get_type.restype = ctypes.c_uint
+    except Exception:
+        return cands
+    for code in range(ord("C"), ord("Z") + 1):
+        root = f"{chr(code)}:\\"
+        try:
+            if get_type(root) != 3:  # DRIVE_FIXED
+                continue
+        except Exception:
+            continue
+        cands.extend((
+            os.path.join(root, "VLC"),
+            os.path.join(root, "VideoLAN", "VLC"),
+            os.path.join(root, "Program Files", "VideoLAN", "VLC"),
+            os.path.join(root, "Program Files (x86)", "VideoLAN", "VLC"),
+        ))
+    return cands
+
+
+def resolve_vlc() -> str | None:
+    """Locate vlc.exe: env override, PATH, registry, common install dirs, drive roots."""
+    cands = [os.environ.get("VLC_PATH") or os.environ.get("MEETING_SILENCE_VLC") or "",
+             shutil.which("vlc") or ""]
     if os.name == "nt":
+        cands += _windows_registry_vlc_candidates()
         for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
                      os.environ.get("LOCALAPPDATA")):
             if base:
-                vlc_cands.append(os.path.join(base, "VideoLAN", "VLC", "vlc.exe"))
+                cands.append(os.path.join(base, "VideoLAN", "VLC", "vlc.exe"))
+        cands += _windows_drive_vlc_candidates()
     elif sys.platform == "darwin":
-        vlc_cands.append("/Applications/VLC.app/Contents/MacOS/VLC")
-    vlc = _candidate_exe(vlc_cands, ("vlc.exe", "vlc"))
-    if vlc:
-        return "vlc", vlc
+        cands.append("/Applications/VLC.app/Contents/MacOS/VLC")
+    return _candidate_exe(cands, ("vlc.exe", "vlc"))
 
-    ffplay_cands = [os.environ.get("FFPLAY") or "", shutil.which("ffplay") or ""]
+
+def resolve_ffplay() -> str | None:
+    cands = [os.environ.get("FFPLAY") or "", shutil.which("ffplay") or ""]
     try:
         ffmpeg = find_bin("ffmpeg")
-        ffplay_cands.append(str(Path(ffmpeg).with_name("ffplay.exe" if os.name == "nt" else "ffplay")))
+        cands.append(str(Path(ffmpeg).with_name("ffplay.exe" if os.name == "nt" else "ffplay")))
     except Exception:
         pass
-    ffplay = _candidate_exe(ffplay_cands, ("ffplay.exe", "ffplay"))
-    if ffplay:
-        return "ffplay", ffplay
-    return None
+    return _candidate_exe(cands, ("ffplay.exe", "ffplay"))
 
 
-def build_player_command(player: tuple[str, str] | None, path: str, start: float) -> list[str] | None:
+def build_player_command(player: tuple[str, str], path: str, start: float) -> list[str] | None:
     """Build the command line that starts `path` exactly at `start` seconds."""
-    if not player:
-        return None
     kind, exe = player
     t = max(0.0, float(start))
     if kind == "vlc":
@@ -213,23 +274,30 @@ def build_player_command(player: tuple[str, str] | None, path: str, start: float
     return None
 
 
+def _spawn(cmd: list[str]) -> bool:
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, creationflags=flags)
+        return True
+    except OSError:
+        return False
+
+
 def launch_player(path: str, start: float) -> tuple[bool, str, bool]:
     """Play `path` from `start` seconds.
 
-    Returns (started, player_label, exact_start). When neither VLC nor ffplay is
-    available, the file is opened with the system default handler (starts at
-    the beginning; exact_start=False).
+    Returns (started, player_label, exact_start). VLC is preferred: it starts
+    at `start` and has a seek bar, time display and progress controls. Without
+    VLC the OS default player is tried (starts at the beginning;
+    exact_start=False), and ffplay is the last resort (exact start, keyboard
+    seeking only).
     """
-    player = resolve_player()
-    cmd = build_player_command(player, path, start)
-    if cmd:
-        try:
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, creationflags=flags)
-            return True, ("VLC" if player[0] == "vlc" else "ffplay"), True
-        except OSError:
-            pass
+    vlc = resolve_vlc()
+    if vlc:
+        cmd = build_player_command(("vlc", vlc), path, start)
+        if cmd and _spawn(cmd):
+            return True, "VLC", True
     try:
         if os.name == "nt":
             os.startfile(path)  # type: ignore[attr-defined]
@@ -237,7 +305,13 @@ def launch_player(path: str, start: float) -> tuple[bool, str, bool]:
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
         return True, "", False
     except Exception:
-        return False, "", False
+        pass
+    ffplay = resolve_ffplay()
+    if ffplay:
+        cmd = build_player_command(("ffplay", ffplay), path, start)
+        if cmd and _spawn(cmd):
+            return True, "ffplay", True
+    return False, "", False
 
 
 class MainWindow(QMainWindow):
@@ -1107,7 +1181,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- actions
     def play_gap(self, path: str, start: float) -> None:
-        """Open the media file in VLC/ffplay starting at the gap's start time."""
+        """Open the media file in VLC (preferred) starting at the gap's start time."""
         if not path or not Path(path).is_file():
             QMessageBox.warning(
                 self, "فایل پیدا نشد",
@@ -1124,8 +1198,8 @@ class MainWindow(QMainWindow):
             self.status_label.setText(f"پخش «{name}» از {fmt_clock(start)} با {player_name}…")
         else:
             self.status_label.setText(
-                f"VLC یا ffplay پیدا نشد؛ «{name}» با پخش‌کننده پیش‌فرض باز شد "
-                f"(شروع دقیق از {fmt_clock(start)} ممکن نیست).")
+                f"VLC پیدا یا اجرا نشد؛ «{name}» با پخش‌کننده پیش‌فرض از ابتدا باز شد "
+                f"(برای دیدن این بازه به {fmt_clock(start)} بروید).")
 
     def open_report(self) -> None:
         if REPORT_HTML.is_file():
