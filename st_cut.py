@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -33,6 +34,7 @@ from st_core import (
     load_all_cache,
     load_cache_entry,
     natural_key,
+    plan_workers,
     probe_media,
     read_json,
     save_cache_entry,
@@ -40,12 +42,17 @@ from st_core import (
     write_json,
 )
 
+_LOG_LOCK = threading.Lock()
+_ENCODER_LOCK = threading.Lock()
+_ENCODER_CACHE: dict[str, str] = {}
+
 
 def append_cut_log(record: dict) -> None:
     """Append one JSON object per line (valid JSONL, timestamp is inside the record)."""
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    with open(LOGS_DIR / "cut_log.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    with _LOG_LOCK:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOGS_DIR / "cut_log.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 def unique_old_path(src: str) -> Path:
@@ -143,9 +150,10 @@ def nvenc_available() -> bool:
 def resolve_encoder(pref: str) -> str:
     if pref == "x264":
         return "x264"
-    if pref == "nvenc":
-        return "nvenc" if nvenc_available() else "x264"
-    return "nvenc" if nvenc_available() else "x264"
+    with _ENCODER_LOCK:
+        if pref not in _ENCODER_CACHE:
+            _ENCODER_CACHE[pref] = "nvenc" if nvenc_available() else "x264"
+        return _ENCODER_CACHE[pref]
 
 
 def output_spec(entry: dict) -> dict:
@@ -201,6 +209,31 @@ def build_filter(segs, has_video: bool) -> str:
     return ";\n".join(lines) + "\n"
 
 
+def _should_seek_inputs(duration: float, segs: list[tuple[float, float]]) -> bool:
+    """Use per-segment -ss/-t inputs when skipping enough silence to beat full decode."""
+    kept = sum(e - s for s, e in segs)
+    skipped = duration - kept
+    return len(segs) <= 24 and skipped >= max(5.0, len(segs) * 4.0)
+
+
+def _build_seek_concat_filter(n: int, has_video: bool) -> str:
+    lines = []
+    v_labels = []
+    a_labels = []
+    for i in range(n):
+        if has_video:
+            lines.append(f"[{i}:v:0]setpts=PTS-STARTPTS[v{i}]")
+            v_labels.append(f"[v{i}]")
+        lines.append(f"[{i}:a:0]asetpts=PTS-STARTPTS[a{i}]")
+        a_labels.append(f"[a{i}]")
+    if has_video:
+        pairs = "".join(v + a for v, a in zip(v_labels, a_labels))
+        lines.append(f"{pairs}concat=n={n}:v=1:a=1[vout][aout]")
+    else:
+        lines.append(f"{''.join(a_labels)}concat=n={n}:v=0:a=1[aout]")
+    return ";\n".join(lines) + "\n"
+
+
 def encode_args(spec: dict, encoder: str, quality: int) -> list[str]:
     kind = spec["kind"]
     if kind == "video":
@@ -225,13 +258,13 @@ def encode_args(spec: dict, encoder: str, quality: int) -> list[str]:
     return ["-c:a", "aac", "-b:a", "160k"]
 
 
-def run_ffmpeg(cmd: list[str], total_s: float, label: str = "") -> tuple[int, str]:
+def run_ffmpeg(cmd: list[str], total_s: float, label: str = "", show_progress: bool = True) -> tuple[int, str]:
     err_file = tempfile.TemporaryFile()
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=err_file,
         text=True, encoding="utf-8", errors="replace", bufsize=1,
     )
-    tty = sys.stdout.isatty()
+    tty = show_progress and sys.stdout.isatty()
     last_print = 0.0
     speed = ""
     cur_us = 0
@@ -239,6 +272,8 @@ def run_ffmpeg(cmd: list[str], total_s: float, label: str = "") -> tuple[int, st
         assert proc.stdout is not None
         for line in proc.stdout:
             line = line.strip()
+            if not show_progress:
+                continue
             if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
                 try:
                     cur_us = int(line.split("=", 1)[1])
@@ -303,35 +338,9 @@ def _drive_of(path) -> str:
     return os.path.splitdrive(os.path.abspath(str(path)))[0].upper()
 
 
-def _fixed_drive_roots() -> list[Path]:
-    roots = []
-    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
-        root = Path(f"{letter}:\\")
-        try:
-            if root.exists():
-                roots.append(root)
-        except OSError:
-            pass
-    return roots
-
-
-def _best_alt_scratch_free(target_path, exclude_drive: str | None = None) -> int:
-    """Largest free space on a drive other than the target drive (for temporary segments)."""
-    td = (exclude_drive or _drive_of(target_path)).upper()
-    best = 0
-    seen = set()
-    for root in _fixed_drive_roots() + [Path(tempfile.gettempdir())]:
-        d = _drive_of(root)
-        if d == td or d in seen:
-            continue
-        seen.add(d)
-        best = max(best, _free_bytes(root))
-    return best
-
-
 def cut_one_exact(entry: dict, plan: dict, args, encoder: str, *,
                   target: Path | None = None, replace_mode: str | None = None,
-                  metadata: dict | None = None) -> dict:
+                  metadata: dict | None = None, show_progress: bool = True) -> dict:
     src = entry["path"]
     duration = float(entry["duration"])
     segs = keep_segments(duration, plan["cuts"])
@@ -365,13 +374,21 @@ def cut_one_exact(entry: dict, plan: dict, args, encoder: str, *,
     tmp = target.parent / f".{target.stem}.cutting{spec['ext']}"
     filter_tmp = target.parent / f".{target.stem}.filter.txt"
     started = time.time()
+    use_seek = _should_seek_inputs(duration, segs)
     try:
-        filter_tmp.write_text(build_filter(segs, spec["kind"] == "video"), encoding="ascii")
         cmd = [
             find_bin("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostats", "-nostdin", "-y",
-            "-progress", "pipe:1", "-i", src,
-            "-filter_complex_script", str(filter_tmp),
+            "-progress", "pipe:1",
         ]
+        if use_seek:
+            # Seek straight to each kept segment so long silent gaps are never decoded.
+            for s, e in segs:
+                cmd += ["-ss", f"{s:.3f}", "-t", f"{max(0.01, e - s):.3f}", "-i", src]
+            filter_tmp.write_text(_build_seek_concat_filter(len(segs), spec["kind"] == "video"), encoding="ascii")
+        else:
+            cmd += ["-i", src]
+            filter_tmp.write_text(build_filter(segs, spec["kind"] == "video"), encoding="ascii")
+        cmd += ["-filter_complex_script", str(filter_tmp)]
         if spec["kind"] == "video":
             cmd += ["-map", "[vout]", "-map", "[aout]"]
         else:
@@ -385,7 +402,7 @@ def cut_one_exact(entry: dict, plan: dict, args, encoder: str, *,
             cmd += ["-f", "matroska"]
         cmd += [str(tmp)]
 
-        rc, err_text = run_ffmpeg(cmd, expected_keep, label=target.name[:40])
+        rc, err_text = run_ffmpeg(cmd, expected_keep, label=target.name[:40], show_progress=show_progress)
         if rc != 0:
             tail = "\n".join(err_text.splitlines()[-4:])
             return {"status": "fail", "error": f"ffmpeg failed (rc={rc}): {tail}"}
@@ -523,17 +540,23 @@ def plan_smart_segments(segs, keyframes, duration):
     return [(round(a, 6), round(b, 6)) for a, b in out]
 
 
-def _segment_list_text(seg_paths) -> str:
+def _concat_inpoint_text(src: str, smart: list[tuple[float, float]], duration: float) -> str:
+    """Build a concat-demuxer list reading kept ranges directly from `src` (no temp segment files)."""
+    pp = str(src).replace("\\", "/").replace("'", "'\\''")
     lines = []
-    for p in seg_paths:
-        pp = str(p).replace("\\", "/").replace("'", "'\\''")
+    for idx, (ks, ke) in enumerate(smart):
         lines.append(f"file '{pp}'")
+        # Keep the tested +1ms / -20ms offsets so ffmpeg never lands on the previous keyframe.
+        if ks > 0.001:
+            lines.append(f"inpoint {ks + 0.001:.6f}")
+        if not (idx == len(smart) - 1 and ke >= duration - 0.05):
+            lines.append(f"outpoint {max(0.02, ke - 0.020):.6f}")
     return "\n".join(lines) + "\n"
 
 
 def cut_one_smart(entry: dict, plan: dict, args, spec: dict, target: Path, *,
                   replace_mode: str | None = None, metadata: dict | None = None) -> dict:
-    """Lossless stream-copy cut aligned to video keyframes (fast, no generation loss)."""
+    """Lossless stream-copy cut aligned to video keyframes via direct concat inpoint/outpoint."""
     if not args.in_place and target.exists() and not args.overwrite:
         return {"status": "skip_existing", "target": str(target)}
     src = entry["path"]
@@ -552,13 +575,9 @@ def cut_one_smart(entry: dict, plan: dict, args, spec: dict, target: Path, *,
     if smart_total >= duration - 0.5 * plan["cut_seconds"]:
         return {"status": "fallback", "error": "smart cut would keep too much of the silence"}
     src_size = os.path.getsize(src)
-    # Stream copy keeps a subset of the original packets. The silent gaps are
-    # often static screen footage with a very low bitrate, so the output can be
-    # almost as large as the source. The target drive needs room for the final
-    # output copy (~1x source). Temporary MKV segments are kept in the same
-    # folder when there is room; otherwise they are placed on another drive.
+    # Direct concat demuxer avoids intermediate MKV segments, so only ~1x source
+    # is needed on the target drive for the output copy.
     target_free = _free_bytes(target.parent)
-    seg_need = int(src_size * 1.02) + 200 * 1024 * 1024
     tmp_need = int(src_size * 1.03) + 250 * 1024 * 1024
     if target_free < tmp_need:
         return {"status": "fallback", "error": (
@@ -566,72 +585,12 @@ def cut_one_smart(entry: dict, plan: dict, args, spec: dict, target: Path, *,
             f"free {target_free / 1e6:.0f} MB); using re-encode instead"
         )}
     target.parent.mkdir(parents=True, exist_ok=True)
-    scratch_root = None
-    workdir = None
-    if target_free >= seg_need + tmp_need:
-        workdir = Path(tempfile.mkdtemp(prefix=".cut_", dir=str(target.parent)))
-    else:
-        td = _drive_of(target)
-        cands = []
-        seen_drives = set()
-        for root in _fixed_drive_roots():
-            d = _drive_of(root)
-            if d == td or d in seen_drives:
-                continue
-            seen_drives.add(d)
-            f = _free_bytes(root)
-            if f >= seg_need:
-                cands.append((f, root / ".meeting-silence-scratch"))
-        tdir = Path(tempfile.gettempdir())
-        if _drive_of(tdir) != td and _drive_of(tdir) not in seen_drives:
-            f = _free_bytes(tdir)
-            if f >= seg_need:
-                cands.append((f, tdir / "meeting-silence-scratch"))
-        cands.sort(key=lambda x: -x[0])
-        for _f, sroot in cands:
-            try:
-                sroot.mkdir(parents=True, exist_ok=True)
-                wd = Path(tempfile.mkdtemp(prefix=".cut_", dir=str(sroot)))
-                workdir, scratch_root = wd, sroot
-                break
-            except OSError:
-                continue
-        if workdir is None:
-            return {"status": "fallback", "error": (
-                f"not enough temp space for lossless segments on any other drive (need about {seg_need / 1e6:.0f} MB); "
-                "using re-encode instead"
-            )}
+    list_path = target.parent / f".{target.stem}.concat.txt"
     tmp_out = target.parent / f".{target.stem}.cutting{spec['ext']}"
-    print(f"  smart copy: {len(smart)} segment(s), temp segments: "
-          f"{'other drive (' + str(scratch_root) + ')' if scratch_root is not None else 'same folder'}")
+    print(f"  smart copy: {len(smart)} segment(s), direct concat (no temp segments)")
     started = time.time()
     try:
-        seg_paths = []
-        for i, (ks, ke) in enumerate(smart, 1):
-            seg_dur = ke - ks
-            seg_path = workdir / f"seg_{i:04d}.mkv"
-            # Seek 1 ms AFTER the keyframe timestamp (never before: ffmpeg would
-            # fall back to the previous keyframe and include a whole extra GOP).
-            ss_arg = max(0.0, ks) + 0.001
-            # Stop 20 ms before the next keyframe so the next keyframe and an
-            # extra trailing audio packet are not included.
-            seg_t = max(0.01, seg_dur - 0.020)
-            cmd = [
-                find_bin("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostats", "-nostdin", "-y",
-                "-ss", f"{ss_arg:.6f}", "-i", src,
-                "-t", f"{seg_t:.6f}",
-                "-map", "0:v:0", "-map", "0:a:0?",
-                "-c", "copy", "-map_metadata", "-1", "-map_chapters", "-1",
-                "-avoid_negative_ts", "make_zero", "-f", "matroska", str(seg_path),
-            ]
-            r = subprocess.run(cmd, capture_output=True, timeout=1800)
-            if r.returncode != 0 or not seg_path.is_file() or seg_path.stat().st_size < 1024:
-                err = r.stderr.decode("utf-8", "replace").strip().splitlines()
-                return {"status": "fallback", "error": f"segment copy failed: {err[-1] if err else 'rc=' + str(r.returncode)}"}
-            seg_paths.append(seg_path)
-
-        list_path = workdir / "list.txt"
-        list_path.write_text(_segment_list_text(seg_paths), encoding="utf-8")
+        list_path.write_text(_concat_inpoint_text(src, smart, duration), encoding="utf-8")
         cmd = [
             find_bin("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostats", "-nostdin", "-y",
             "-f", "concat", "-safe", "0", "-i", str(list_path),
@@ -672,7 +631,7 @@ def cut_one_smart(entry: dict, plan: dict, args, spec: dict, target: Path, *,
             "size_after": out_size,
             "gaps_cut": len(plan["cuts"]),
             "segments_kept": len(smart),
-            "segments_temp": "other_drive" if scratch_root is not None else "same_folder",
+            "segments_temp": "none",
             "encoder": "copy",
             "quality": None,
             "min_silence": args.min_silence,
@@ -694,23 +653,17 @@ def cut_one_smart(entry: dict, plan: dict, args, spec: dict, target: Path, *,
             result["backup"] = str(backup)
         return result
     finally:
-        if workdir is not None:
-            shutil.rmtree(workdir, ignore_errors=True)
-        if scratch_root is not None:
+        for f in (list_path, tmp_out):
             try:
-                scratch_root.rmdir()
+                if f.exists():
+                    f.unlink()
             except OSError:
                 pass
-        try:
-            if tmp_out.exists():
-                tmp_out.unlink()
-        except OSError:
-            pass
 
 
-def cut_one(entry: dict, plan: dict, args, encoder: str, *,
+def cut_one(entry: dict, plan: dict, args, encoder: str | None = None, *,
             target: Path | None = None, replace_mode: str | None = None,
-            metadata: dict | None = None) -> dict:
+            metadata: dict | None = None, show_progress: bool = True) -> dict:
     spec = output_spec(entry)
     if target is None:
         spec, target = _task_target(entry, args)
@@ -720,8 +673,50 @@ def cut_one(entry: dict, plan: dict, args, encoder: str, *,
         if res.get("status") != "fallback":
             return res
         print(f"  [smart copy unavailable -> exact re-encode] {res.get('error')}")
-    return cut_one_exact(entry, plan, args, encoder, target=target,
-                         replace_mode=replace_mode, metadata=metadata)
+    enc = encoder if encoder is not None else (
+        resolve_encoder(getattr(args, "encoder", "auto")) if spec["kind"] == "video" else "x264"
+    )
+    return cut_one_exact(entry, plan, args, enc, target=target,
+                         replace_mode=replace_mode, metadata=metadata,
+                         show_progress=show_progress)
+
+
+def _disk_cap(plans: list[dict], max_w: int) -> int:
+    """Cap concurrent workers so simultaneous temp outputs fit comfortably on each target drive."""
+    if max_w <= 1:
+        return 1
+    per_drive_max: dict[str, int] = {}
+    for p in plans:
+        d = _drive_of(p["target"])
+        need = int(p["est_out"] * 1.15) + 200 * 1024 * 1024
+        if need > per_drive_max.get(d, 0):
+            per_drive_max[d] = need
+    cap = max_w
+    for d, need in per_drive_max.items():
+        free = _free_bytes(Path(d + "\\"))
+        usable = max(0, free - 350 * 1024 * 1024)
+        cap = min(cap, max(1, usable // max(1, need)))
+    return max(1, cap)
+
+
+def _plan_cut_group_workers(plans: list[dict], is_video: bool, mode: str,
+                            encoder: str | None, requested: int) -> int:
+    """Pick concurrent ffmpeg count for a batch based on measured speed and safety."""
+    n = len(plans)
+    if n <= 1:
+        return n
+    if requested and int(requested) > 0:
+        return max(1, min(int(requested), n))
+    if not is_video:
+        # Single-threaded audio encoders (libmp3lame/aac) scale well up to physical cores.
+        base = plan_workers(n)["workers"]
+    elif mode == "exact" and encoder == "nvenc":
+        # Two concurrent NVENC pipelines hide decode/mux gaps without thrashing one chip.
+        base = min(2, plan_workers(n)["workers"])
+    else:
+        # smart copy is I/O-bound on a single NVMe; libx264 already multithreads across cores.
+        return 1
+    return _disk_cap(plans, base)
 
 
 def run_cut_command(args) -> int:
@@ -806,14 +801,9 @@ def run_cut_command(args) -> int:
         max_other = max([p["est_out"] for p in other_ps] + [0])
         temp_need = max(1.05 * max_smart, 1.2 * max_other) + 350 * MB
         need_total = est_total + temp_need
-        alt_free = _best_alt_scratch_free(args.out_dir)
-        seg_need = 1.02 * max_smart + 250 * MB if smart_ps else 0
-        warn = free < need_total or (smart_ps and alt_free < seg_need and free < est_total + temp_need + seg_need)
+        warn = free < need_total
         print(f"Free space at output: {free / 1e9:.1f} GB | estimated outputs {est_total / 1e9:.2f} GB + temp ~{temp_need / 1e9:.2f} GB"
               f" = peak ~{need_total / 1e9:.2f} GB" + ("  [WARNING: might not be enough; files that do not fit fall back to re-encode or fail]" if warn else ""))
-        if smart_ps:
-            print(f"Lossless copy needs temp segments up to ~{seg_need / 1e9:.2f} GB "
-                  f"(largest free space on another drive: {alt_free / 1e9:.1f} GB)")
     else:
         drives = sorted({os.path.splitdrive(p["entry"]["path"])[0] for p in all_plans})
         for d in drives:
@@ -823,13 +813,9 @@ def run_cut_command(args) -> int:
             max_smart = max([p["est_out"] for p in smart_ps] + [0])
             max_other = max([p["est_out"] for p in other_ps] + [0])
             temp_need = max(1.05 * max_smart, 1.2 * max_other) + 350 * MB
-            seg_need = 1.02 * max_smart + 250 * MB if smart_ps else 0
             free = _free_bytes(Path(d + chr(92)))
-            alt_free = _best_alt_scratch_free(Path(d + chr(92)))
-            warn = free < temp_need or (smart_ps and alt_free < seg_need and free < temp_need + seg_need)
+            warn = free < temp_need
             msg = f"Free space on {d}\\: {free / 1e9:.1f} GB | max single-file temp on this drive ~{temp_need / 1e9:.2f} GB"
-            if smart_ps:
-                msg += f" | lossless segments up to ~{seg_need / 1e9:.2f} GB (other drives free: {alt_free / 1e9:.1f} GB)"
             print(msg + ("  [WARNING: some files may fall back to re-encode or fail]" if warn else ""))
 
     # write cut plan csv
@@ -862,13 +848,17 @@ def run_cut_command(args) -> int:
         print("Dry run only: nothing was modified.")
         return 0
 
-    has_video = any(p["spec"]["kind"] == "video" for p in all_plans)
-    encoder = resolve_encoder(args.encoder) if has_video else "x264"
+    video_plans = [p for p in all_plans if p["spec"]["kind"] == "video"]
+    audio_plans = [p for p in all_plans if p["spec"]["kind"] != "video"]
+    has_video = bool(video_plans)
     mode = getattr(args, "mode", "smart")
+    req_workers = int(getattr(args, "workers", 0) or 0)
+    # Resolve NVENC lazily in smart mode so we skip the startup probe when copy succeeds.
+    encoder = resolve_encoder(args.encoder) if (has_video and mode == "exact") else None
     if has_video:
         if mode == "smart":
-            print("Video mode: smart lossless stream copy (no re-encode, cuts aligned to keyframes; "
-                  f"fallback encoder {'h264_nvenc' if encoder == 'nvenc' else 'libx264'})")
+            print("Video mode: smart lossless stream copy (direct concat, cuts aligned to keyframes; "
+                  "fallback encoder resolved only if needed)")
         else:
             print(f"Video mode: exact re-encode | encoder {'h264_nvenc (GPU)' if encoder == 'nvenc' else 'libx264 (CPU)'} "
                   f"| quality {args.quality}")
@@ -876,30 +866,60 @@ def run_cut_command(args) -> int:
     ok_count = 0
     skip_existing = 0
     failures = []
+    done_idx = 0
+    total_n = len(all_plans)
     t_all = time.time()
-    for i, p in enumerate(all_plans, 1):
-        e, plan = p["entry"], p["plan"]
-        print(f"[{i}/{len(all_plans)}] {e['path']}", flush=True)
-        try:
-            res = cut_one(e, plan, args, encoder)
-        except Exception as exc:  # noqa: BLE001
-            res = {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
+
+    def _report_result(p: dict, res: dict) -> None:
+        nonlocal ok_count, skip_existing, done_idx
+        done_idx += 1
+        e = p["entry"]
         st = res.get("status")
         if st == "ok":
             ok_count += 1
             suffix = ""
             if res.get("smart") and res.get("extra_kept"):
                 suffix = f", +{res['extra_kept']:.1f}s keyframe margin kept"
-            print(f"  OK in {res['elapsed']:.1f}s -> {res['target']} "
-                  f"({res['out_size'] / 1e6:.1f} MB, {fmt_hms(res['out_dur'])}{suffix})")
+            print(f"  [{done_idx}/{total_n}] OK in {res['elapsed']:.1f}s -> {res['target']} "
+                  f"({res['out_size'] / 1e6:.1f} MB, {fmt_hms(res['out_dur'])}{suffix})", flush=True)
             append_log("cut_run.log", f"OK {e['path']} -> {res['target']} ({res['elapsed']:.1f}s)")
         elif st == "skip_existing":
             skip_existing += 1
-            print(f"  skipped (output exists): {res.get('target')}")
+            print(f"  [{done_idx}/{total_n}] skipped (output exists): {res.get('target')}", flush=True)
         else:
             failures.append((e["path"], res.get("error", "unknown error")))
-            print(f"  FAILED: {res.get('error')}")
+            print(f"  [{done_idx}/{total_n}] FAILED {e['path']}: {res.get('error')}", flush=True)
             append_log("cut_run.log", f"FAIL {e['path']}: {res.get('error')}")
+
+    def _run_group(group: list[dict], is_video: bool, label: str) -> None:
+        if not group:
+            return
+        w = _plan_cut_group_workers(group, is_video, mode, encoder, req_workers)
+        if w <= 1:
+            for p in group:
+                e, plan = p["entry"], p["plan"]
+                print(f"[{done_idx + 1}/{total_n}] {e['path']}", flush=True)
+                try:
+                    res = cut_one(e, plan, args, encoder)
+                except Exception as exc:  # noqa: BLE001
+                    res = {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
+                _report_result(p, res)
+            return
+        import concurrent.futures as cf
+        w_mode = "manual" if req_workers > 0 else "auto"
+        print(f"Running {len(group)} {label} job(s) with {w} parallel worker(s) ({w_mode}).", flush=True)
+        def _job(p: dict) -> dict:
+            try:
+                return cut_one(p["entry"], p["plan"], args, encoder, show_progress=False)
+            except Exception as exc:  # noqa: BLE001
+                return {"status": "fail", "error": f"{type(exc).__name__}: {exc}"}
+        with cf.ThreadPoolExecutor(max_workers=w) as ex:
+            futs = {ex.submit(_job, p): p for p in group}
+            for fut in cf.as_completed(futs):
+                _report_result(futs[fut], fut.result())
+
+    _run_group(audio_plans, is_video=False, label="audio")
+    _run_group(video_plans, is_video=True, label="video")
 
     print(f"\nDone in {fmt_hms(time.time() - t_all)}: {ok_count} cut, {skip_existing} skipped, {len(failures)} failed.")
     if failures:
@@ -998,7 +1018,8 @@ def run_cut_gaps_command(args) -> int:
         mode=args.mode, min_silence=args.min_silence, pad=args.pad,
         max_gap_peak_db=args.max_gap_peak_db,
     )
-    encoder = resolve_encoder(args.encoder) if spec["kind"] == "video" else "x264"
+    # Only probe NVENC up front when exact video encoding is explicitly requested.
+    encoder = resolve_encoder(args.encoder) if (spec["kind"] == "video" and args.mode == "exact") else None
     mode_label = args.mode if spec["kind"] == "video" else "exact (audio)"
     print(f"Mode: {mode_label}", flush=True)
     res = cut_one(entry, sel_plan, cut_args, encoder, target=target,

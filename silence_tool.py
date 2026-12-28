@@ -276,6 +276,9 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--quality", type=int, default=21,
                     help="x264 CRF / NVENC CQ, lower = better quality (default 21)")
     cp.add_argument("--overwrite", action="store_true", help="overwrite existing outputs in --out mode")
+    cp.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
+                    help="parallel cut processes; 0 (default) = auto (parallel audio / up to 2 NVENC exact, "
+                         "sequential smart copy / x264)")
     add_common(cp)
     cp.set_defaults(func=cmd_cut)
 
