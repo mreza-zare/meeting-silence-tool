@@ -10,7 +10,7 @@ Double-click **`MeetingSilenceTool.exe`** in the project folder. The default lan
 2. Set **Minimum silence** (default: 5 minutes).
 3. Click **Start scan**. Only checked files are analyzed. Progress is shown in the same window; if you click **Stop**, completed files remain cached and the next run resumes from there.
 4. In the **Results** tab, files with long silence and their gaps (start, end, length, cut range, peak level) are displayed. Each gap has a **▶ Play** button that opens the file at that exact start time in VLC (with seek bar, time display, and scrubbing; see **Troubleshooting**). All outputs are saved automatically in `reports/`: `report.html`, `silence_summary.csv`, `silence_intervals.csv`, and `report.json`. Use **Full report (HTML)** and **Reports folder** to open them.
-5. **Remove selected gaps from one or more files (video or audio such as MP4/MP3):** click a file in the Results table to open its gaps below, check only the gaps you want to remove in the **Select** column, click **Remove selected gaps**, and confirm. You can then immediately select other files and click **Remove selected gaps** to queue them too — up to **2 jobs** run concurrently (at most **1 video** at a time to protect disk throughput and temp space; audio+audio or video+audio run in parallel), and additional files wait in the queue automatically. Each original file is kept untouched in the same format with ` - old` appended to its name in the same folder (or ` - old2`, ` - old3`, … before the extension if already taken), the new file keeps the **original name**, and its `title` metadata is set to the filename stem (original `artist`/contributors and other metadata are preserved). Only checked gaps are removed; other silence gaps stay untouched. Afterwards, each updated file is re-analyzed and the report is rebuilt sequentially. Protected or too-short gaps cannot be checked.
+5. **Remove selected gaps from one or more files (video or audio such as MP4/MP3):** click a file in the Results table to open its gaps below, check only the gaps you want to remove in the **Select** column, optionally click **Edit range** (or double-click a row) to manually shorten or lengthen a gap's cut start/end (with `-60s/-10s/+10s/+60s` buttons and **Reset to detected**), click **Remove selected gaps**, and confirm. You can then immediately select other files and click **Remove selected gaps** to queue them too — up to **2 jobs** run concurrently (at most **1 video** at a time to protect disk throughput and temp space; audio+audio or video+audio run in parallel), and additional files wait in the queue automatically. Each original file is kept untouched in the same format with ` - old` appended to its name in the same folder (or ` - old2`, ` - old3`, … before the extension if already taken), the new file keeps the **original name**, and its `title` metadata is set to the filename stem (original `artist`/contributors and other metadata are preserved). Only checked gaps are removed; other silence gaps stay untouched. Afterwards, each updated file is re-analyzed and the report is rebuilt sequentially. Protected or too-short gaps cannot be checked.
 6. **Selected folder only** limits results to the chosen folder; check **Show files without silence too** to include files without long silence.
 
 The desktop GUI handles scanning, reporting, playback, and removing selected gaps from one file. Batch/automatic cutting of all files or exporting to another folder is done from the command line (see **Step 3**).
@@ -146,13 +146,16 @@ python silence_tool.py cut-gaps "D:\Meetings\Session 03.mp4" --gaps 1,3
 
 # Works on audio files such as MP3 too
 python silence_tool.py cut-gaps "D:\Meetings\Voice 01.mp3" --gaps 2
+
+# Manually shorten or lengthen gap 1's cut range (HH:MM:SS, MM:SS, or seconds)
+python silence_tool.py cut-gaps "D:\Meetings\Session 03.mp4" --gaps 1,3 --ranges "1=01:50:00-02:09:00" --dry-run
 ```
 
 - The current file is renamed untouched to `Session 03 - old.mp4` (or `Session 03 - old2.mp4`, `Session 03 - old3.mp4`, … if already present); the new file keeps `Session 03.mp4` and sets `title` to `Session 03` (the filename stem), preserving the original `artist`/contributors and other metadata. ` - old` backups keep the original extension so they remain playable directly, and directory scans ignore them.
 - Only the selected gaps are removed. Video and MP3 follow `--mode` (default `smart` lossless copy with automatic fallback to `exact`); other audio formats (M4A/AAC/…) always re-encode accurately.
 - Afterwards, the new file is re-analyzed and the report is rebuilt (may take a few minutes for large files). Pass `--no-rescan` to skip re-analysis.
 - If the container extension must change (`.aac` → `.m4a` or `.mov`/`.webm` → `.mp4`), the stem is kept and the original moves to `<stem> - old.<old ext>` (keeping its original extension).
-- Gap numbers are evaluated against the current settings (`--min-silence`, `--pad`, `--max-gap-peak-db`); pass the same values as the report to match. Invalid numbers, protected/too-short gaps, missing cache, or stale cache (modified file) exit with an error without touching the file. `--mode`, `--encoder`, and `--quality` work the same as in `cut`.
+- Gap numbers are evaluated against the current settings (`--min-silence`, `--pad`, `--max-gap-peak-db`); pass the same values as the report to match. Optional `--ranges "1=START-END,..."` overrides specific selected gaps (allowing shortening, lengthening, or cutting a formerly protected/too-short gap within `0..duration` and minimum `0.2 s`). Invalid numbers/ranges, unedited protected/too-short gaps, missing cache, or stale cache (modified file) exit with an error without touching the file. `--mode`, `--encoder`, and `--quality` work the same as in `cut`.
 
 ## Useful Options
 
@@ -168,6 +171,7 @@ python silence_tool.py cut-gaps "D:\Meetings\Voice 01.mp3" --gaps 2
 | `--limit 2` | Process at most N files | all |
 | `--overwrite` | Overwrite existing outputs in `--out` mode | off |
 | `--gaps 1,3` | (`cut-gaps` only) 1-based gap numbers to remove from the file | required |
+| `--ranges "1=01:50:00-02:09:00"` | (`cut-gaps` only) Optional manual start/end overrides for selected gaps (`HH:MM:SS`, `MM:SS`, or seconds) | off |
 | `--dry-run` | (`cut` and `cut-gaps`) Preview plan/durations/backup without modifying files | off |
 | `--no-rescan` | (`cut-gaps` only) Skip re-analyzing the new file after cutting | off |
 | `--no-report` | (`cut-gaps` only) Skip rebuilding reports after cutting (used by the GUI queue) | off |
@@ -211,7 +215,7 @@ Available tools:
 | `get_file_gaps` | Inspect one file's cache freshness, media specs, and 1-based gap indices |
 | `preview_cut` | Safe dry-run preview of batch cutting (`reports/cut_plan.csv`) |
 | `cut_silence` | Batch cut with safety gate (`confirm=False` runs a dry-run preview; pass `confirm=True` to execute) |
-| `cut_gaps` | Single-file selective gap removal keeping `<stem> - old.<ext>` backup and setting `title` while preserving `artist`/contributors (`dry_run=True` by default) |
+| `cut_gaps` | Single-file selective gap removal (with optional `ranges` overrides) keeping `<stem> - old.<ext>` backup and setting `title` while preserving `artist`/contributors (`dry_run=True` by default) |
 | `get_logs` | Read recent `cut_log.jsonl` records, `cut_run.log`/`scan.log` lines, or `scan_errors.json` |
 
 ## Project Layout

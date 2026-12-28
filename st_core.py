@@ -244,6 +244,44 @@ def fmt_clock(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+def fmt_clock_exact(seconds: float) -> str:
+    """HH:MM:SS (with fractional seconds when non-integer) for editable cut bounds."""
+    ms = max(0, int(round(float(seconds) * 1000.0)))
+    h, rem = divmod(ms, 3_600_000)
+    m, rem = divmod(rem, 60_000)
+    s, frac = divmod(rem, 1000)
+    if frac == 0:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{h:02d}:{m:02d}:{s:02d}.{f'{frac:03d}'.rstrip('0')}"
+
+
+def parse_clock(text: str) -> float:
+    """Parse HH:MM:SS(.ms), MM:SS(.ms), or plain seconds into a non-negative float."""
+    s = str(text or "").strip().replace(",", ".")
+    if not s:
+        raise ValueError("empty time value")
+    parts = s.split(":")
+    if len(parts) > 3:
+        raise ValueError(f"invalid time {text!r}; use HH:MM:SS, MM:SS, or seconds")
+    try:
+        vals = [float(p) for p in parts]
+    except ValueError as exc:
+        raise ValueError(f"invalid time {text!r}; use HH:MM:SS, MM:SS, or seconds") from exc
+    if any(not math.isfinite(v) or v < 0 for v in vals):
+        raise ValueError(f"time must be a non-negative finite value: {text!r}")
+    if len(vals) == 3:
+        h, m, sec = vals
+        if m >= 60 or sec >= 60:
+            raise ValueError(f"invalid time {text!r}; minutes and seconds must be < 60")
+        return h * 3600.0 + m * 60.0 + sec
+    if len(vals) == 2:
+        m, sec = vals
+        if sec >= 60:
+            raise ValueError(f"invalid time {text!r}; seconds must be < 60")
+        return m * 60.0 + sec
+    return vals[0]
+
+
 def natural_key(s: str):
     parts = re.split(r"(\d+)", s or "")
     return [(0, int(p)) if p.isdigit() else (1, p.lower()) for p in parts]

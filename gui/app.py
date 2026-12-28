@@ -21,10 +21,10 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 from st_core import (  # noqa: E402
-    DEFAULT_MIN_SILENCE, discover, find_bin, fmt_clock, fmt_hms,
-    natural_key, physical_core_count, read_json,
+    DEFAULT_MIN_SILENCE, discover, find_bin, fmt_clock, fmt_clock_exact,
+    fmt_hms, natural_key, parse_clock, physical_core_count, read_json,
 )
-from st_cut import unique_old_path  # noqa: E402
+from st_cut import _merge_cuts, unique_old_path  # noqa: E402
 from st_i18n import (  # noqa: E402
     DEFAULT_LANG, LANG_LABELS, SUPPORTED_LANGS, fmt_duration_short,
     fmt_gap_label, is_rtl, normalize_lang, peak_level_info, t as tr_text,
@@ -33,8 +33,8 @@ from st_i18n import (  # noqa: E402
 from PyQt5.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QThread, QTimer, QUrl, pyqtSignal  # noqa: E402
 from PyQt5.QtGui import QColor, QDesktopServices, QFont, QIcon, QPalette  # noqa: E402
 from PyQt5.QtWidgets import (  # noqa: E402
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QSpinBox, QSplitter, QStackedWidget, QStyle,
     QStyledItemDelegate, QTabBar, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
@@ -386,6 +386,157 @@ def launch_player(path: str, start: float) -> tuple[bool, str, bool]:
     return False, "", False
 
 
+class _GapRangeDialog(QDialog):
+    """Dialog for manually shortening or lengthening a gap's cut range."""
+
+    def __init__(
+        self,
+        parent,
+        *,
+        name: str,
+        gap_index: int,
+        duration: float,
+        det_start: float,
+        det_end: float,
+        cur_start: float,
+        cur_end: float,
+        tr,
+        lang: str,
+        theme: str,
+    ):
+        super().__init__(parent)
+        self._tr = tr
+        self._lang = lang
+        self._duration = max(0.0, float(duration))
+        self._colors = THEMES[_normalize_theme(theme)]
+        self.result_range: tuple[float, float] | None = None
+        self.reset_requested = False
+
+        self.setWindowTitle(tr("dlg_edit_gap_title", i=gap_index))
+        self.setModal(True)
+        self.setMinimumWidth(420)
+        self.setLayoutDirection(Qt.RightToLeft if is_rtl(lang) else Qt.LeftToRight)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        info_lbl = QLabel(tr("dlg_edit_gap_info", name=name, dur=fmt_clock(self._duration)))
+        info_lbl.setWordWrap(True)
+        lay.addWidget(info_lbl)
+
+        det_range = f"{fmt_clock_exact(det_start)} – {fmt_clock_exact(det_end)}"
+        if is_rtl(lang):
+            # Use LRE/PDF so Qt5 keeps "start – end" ordered left-to-right inside RTL text.
+            det_range = f"\u202a{det_range}\u202c"
+        det_lbl = QLabel(tr("dlg_edit_gap_detected", range=det_range))
+        det_lbl.setObjectName("muted")
+        lay.addWidget(det_lbl)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
+        grid.setColumnStretch(1, 1)
+        self.start_edit = self._add_bound_row(grid, 0, tr("dlg_edit_gap_start"), cur_start)
+        self.end_edit = self._add_bound_row(grid, 2, tr("dlg_edit_gap_end"), cur_end)
+        lay.addLayout(grid)
+
+        self.preview_lbl = QLabel("")
+        self.preview_lbl.setWordWrap(True)
+        lay.addWidget(self.preview_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.reset_btn = QPushButton(tr("dlg_edit_gap_reset"))
+        self.reset_btn.clicked.connect(self._on_reset)
+        btn_row.addWidget(self.reset_btn)
+        btn_row.addStretch(1)
+        cancel_btn = QPushButton(tr("dlg_edit_gap_cancel"))
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+        self.save_btn = QPushButton(tr("dlg_edit_gap_save"))
+        self.save_btn.setObjectName("primary")
+        self.save_btn.setDefault(True)
+        self.save_btn.clicked.connect(self._on_save)
+        btn_row.addWidget(self.save_btn)
+        lay.addLayout(btn_row)
+
+        self.start_edit.textChanged.connect(self._validate)
+        self.end_edit.textChanged.connect(self._validate)
+        self._validate()
+
+    def _add_bound_row(self, grid: QGridLayout, grid_row: int, label: str, initial: float) -> QLineEdit:
+        lbl = QLabel(label)
+        grid.addWidget(lbl, grid_row, 0)
+        edit = QLineEdit(fmt_clock_exact(initial))
+        edit.setLayoutDirection(Qt.LeftToRight)
+        edit.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        grid.addWidget(edit, grid_row, 1)
+
+        nudge_box = QWidget()
+        nudge_box.setLayoutDirection(Qt.LeftToRight)
+        nudge = QHBoxLayout(nudge_box)
+        nudge.setContentsMargins(0, 0, 0, 4)
+        nudge.setSpacing(6)
+        for delta in (-60, -10, 10, 60):
+            txt = f"+{delta}s" if delta > 0 else f"{delta}s"
+            b = QPushButton(txt)
+            b.setMinimumWidth(52)
+            b.clicked.connect(lambda _=False, ed=edit, d=delta: self._nudge(ed, d))
+            nudge.addWidget(b)
+        nudge.addStretch(1)
+        grid.addWidget(nudge_box, grid_row + 1, 1)
+        return edit
+
+    def _nudge(self, edit: QLineEdit, delta: int) -> None:
+        try:
+            cur = parse_clock(edit.text())
+        except ValueError:
+            return
+        new_val = min(self._duration, max(0.0, cur + delta))
+        edit.setText(fmt_clock_exact(new_val))
+
+    def _validate(self) -> tuple[float, float] | None:
+        try:
+            s = parse_clock(self.start_edit.text())
+            e = parse_clock(self.end_edit.text())
+        except ValueError:
+            self._set_error(self._tr("dlg_edit_gap_err_fmt"))
+            return None
+        if s < 0 or e > self._duration + 0.05:
+            self._set_error(self._tr("dlg_edit_gap_err_bounds", dur=fmt_clock_exact(self._duration)))
+            return None
+        s = max(0.0, s)
+        e = min(self._duration, e)
+        if s >= e:
+            self._set_error(self._tr("dlg_edit_gap_err_order"))
+            return None
+        if e - s < 0.2:
+            self._set_error(self._tr("dlg_edit_gap_err_short"))
+            return None
+        self.preview_lbl.setStyleSheet(f"color: {self._colors['cut_fg']}; font-weight: 600;")
+        self.preview_lbl.setText(self._tr("dlg_edit_gap_preview", dur=fmt_hms(e - s)))
+        self.save_btn.setEnabled(True)
+        return (round(s, 3), round(e, 3))
+
+    def _set_error(self, msg: str) -> None:
+        self.preview_lbl.setStyleSheet(f"color: {self._colors['danger_fg']}; font-weight: 600;")
+        self.preview_lbl.setText(msg)
+        self.save_btn.setEnabled(False)
+
+    def _on_reset(self) -> None:
+        self.reset_requested = True
+        self.result_range = None
+        self.accept()
+
+    def _on_save(self) -> None:
+        res = self._validate()
+        if res is None:
+            return
+        self.result_range = res
+        self.accept()
+
+
 class _DiscoverThread(QThread):
     """Run folder discovery off the UI thread so large or network drives stay responsive."""
     done = pyqtSignal(int, str, list)
@@ -427,6 +578,7 @@ class MainWindow(QMainWindow):
         self._cut_last_ok_target = ""
         self._cut_last_exit_code = 0
         self._just_cut_keys: set[str] = set()
+        self._gap_overrides: dict[str, dict[int, tuple[float, float]]] = {}
         self._discover_token = 0
         self._discover_threads: list[_DiscoverThread] = []
 
@@ -622,6 +774,8 @@ class MainWindow(QMainWindow):
         ])
         self.remove_gaps_btn.setText(self._tr("gui_remove_gaps"))
         self.remove_gaps_btn.setToolTip(self._tr("gui_remove_gaps_tip"))
+        self.edit_gap_btn.setText(self._tr("gui_edit_gap"))
+        self.edit_gap_btn.setToolTip(self._tr("gui_edit_gap_tip"))
         self.gaps_table.setHorizontalHeaderLabels([
             self._tr("gui_gaps_col_sel"), "#", self._tr("gui_gaps_col_start"),
             self._tr("gui_gaps_col_end"), self._tr("gui_gaps_col_len"),
@@ -932,6 +1086,11 @@ class MainWindow(QMainWindow):
         self.remove_gaps_btn.setEnabled(False)
         self.remove_gaps_btn.clicked.connect(self.remove_selected_gaps)
         gap_bar.addWidget(self.remove_gaps_btn)
+        self.edit_gap_btn = QPushButton(self._tr("gui_edit_gap"))
+        self.edit_gap_btn.setToolTip(self._tr("gui_edit_gap_tip"))
+        self.edit_gap_btn.setEnabled(False)
+        self.edit_gap_btn.clicked.connect(self.edit_selected_gap)
+        gap_bar.addWidget(self.edit_gap_btn)
         self.gap_sel_label = QLabel("", objectName="muted")
         gap_bar.addWidget(self.gap_sel_label)
         gap_bar.addStretch(1)
@@ -950,6 +1109,8 @@ class MainWindow(QMainWindow):
         self.gaps_table.setColumnWidth(7, 104)
         self.gaps_table.verticalHeader().setDefaultSectionSize(32)
         self.gaps_table.itemChanged.connect(self._on_gap_item_changed)
+        self.gaps_table.itemSelectionChanged.connect(self._update_gap_selection)
+        self.gaps_table.cellDoubleClicked.connect(self._on_gap_double_clicked)
         dl.addWidget(self.gaps_table, 1)
         splitter.addWidget(detail)
         splitter.setStretchFactor(0, 2)
@@ -1331,6 +1492,8 @@ class MainWindow(QMainWindow):
             return
 
         full_path = str(f.get("path", ""))
+        fkey = self._file_key(full_path)
+        file_overrides = self._gap_overrides.get(fkey) or {}
         name = os.path.basename(full_path)
         self.details_title.setText(self._tr("gui_details_file", name=name))
         self.gaps_table.blockSignals(True)
@@ -1338,15 +1501,28 @@ class MainWindow(QMainWindow):
         for j, n in enumerate(notes, 1):
             table_row = j - 1
             start_s = float(n.get("start", 0.0))
-            can_cut = bool(n.get("cut"))
+            det_cut_s = float(n.get("cut_start", start_s))
+            det_cut_e = float(n.get("cut_end", float(n.get("end", 0.0))))
+            ov = file_overrides.get(j)
+            if ov is not None:
+                eff_s, eff_e = ov
+                eff_len = max(0.0, eff_e - eff_s)
+                can_cut = eff_len >= 0.2
+                play_s = eff_s
+            else:
+                eff_s, eff_e = det_cut_s, det_cut_e
+                eff_len = float(n.get("cut_length", n.get("length", 0.0)) or 0.0)
+                can_cut = bool(n.get("cut"))
+                play_s = start_s
             chk = QTableWidgetItem()
             if can_cut:
                 chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 chk.setCheckState(Qt.Unchecked)
-                chk.setToolTip(self._tr(
-                    "gui_gap_tip_cut",
-                    dur=fmt_hms(float(n.get("cut_length", n.get("length", 0.0)) or 0.0)),
-                ))
+                if ov is not None:
+                    orig_txt = f"{fmt_clock_exact(det_cut_s)} – {fmt_clock_exact(det_cut_e)}"
+                    chk.setToolTip(self._tr("gui_gap_tip_edited", dur=fmt_hms(eff_len), orig=orig_txt))
+                else:
+                    chk.setToolTip(self._tr("gui_gap_tip_cut", dur=fmt_hms(eff_len)))
             else:
                 chk.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 chk.setToolTip(
@@ -1354,7 +1530,8 @@ class MainWindow(QMainWindow):
                     + (self._tr("gui_gap_tip_protected") if n.get("protected") else "")
                 )
             chk.setData(Qt.UserRole, j)
-            chk.setData(Qt.UserRole + 1, float(n.get("cut_length", 0.0) or 0.0))
+            chk.setData(Qt.UserRole + 1, eff_len)
+            chk.setData(Qt.UserRole + 2, (eff_s, eff_e) if can_cut else None)
             self.gaps_table.setItem(table_row, 0, chk)
 
             vals = [
@@ -1365,9 +1542,14 @@ class MainWindow(QMainWindow):
                 "",
                 peak_label(n.get("peak_db"), self.lang),
             ]
-            if n.get("cut"):
-                cut_start = fmt_clock(float(n.get("cut_start", 0.0)))
-                cut_end = fmt_clock(float(n.get("cut_end", 0.0)))
+            if ov is not None:
+                range_txt = f"{fmt_clock(eff_s)} – {fmt_clock(eff_e)}"
+                if is_rtl(self.lang):
+                    range_txt = f"\u200e{range_txt}\u200e"
+                vals[4] = f"{range_txt} {self._tr('gui_gap_edited_tag')}"
+            elif n.get("cut"):
+                cut_start = fmt_clock(det_cut_s)
+                cut_end = fmt_clock(det_cut_e)
                 range_txt = f"{cut_start} – {cut_end}"
                 vals[4] = f"\u200e{range_txt}\u200e" if is_rtl(self.lang) else range_txt
             elif n.get("protected"):
@@ -1377,7 +1559,14 @@ class MainWindow(QMainWindow):
             for c, text in enumerate(vals, start=1):
                 it = QTableWidgetItem(text)
                 it.setTextAlignment(Qt.AlignCenter)
-                if c == 6:
+                if c == 5 and ov is not None:
+                    it.setForeground(self._color("cut_fg"))
+                    fnt = it.font()
+                    fnt.setBold(True)
+                    it.setFont(fnt)
+                    orig_txt = f"{fmt_clock_exact(det_cut_s)} – {fmt_clock_exact(det_cut_e)}"
+                    it.setToolTip(self._tr("gui_gap_tip_edited", dur=fmt_hms(eff_len), orig=orig_txt))
+                elif c == 6:
                     peak = n.get("peak_db")
                     try:
                         pv = float(peak) if peak is not None else None
@@ -1397,9 +1586,9 @@ class MainWindow(QMainWindow):
             btn = QPushButton(self._tr("gui_play_btn"))
             btn.setObjectName("playBtn")
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setToolTip(self._tr("gui_play_tip", time=fmt_clock(start_s)))
+            btn.setToolTip(self._tr("gui_play_tip", time=fmt_clock(play_s)))
             btn.clicked.connect(
-                lambda _checked=False, p=full_path, s=start_s: self.play_gap(p, s))
+                lambda _checked=False, p=full_path, s=play_s: self.play_gap(p, s))
             hl.addWidget(btn, 0, Qt.AlignCenter)
             self.gaps_table.setCellWidget(table_row, 7, holder)
         self.gaps_table.blockSignals(False)
@@ -1416,15 +1605,83 @@ class MainWindow(QMainWindow):
         return out
 
     def _selected_gap_cut_seconds(self) -> float:
-        total = 0.0
+        cuts: list[list[float]] = []
         for r in range(self.gaps_table.rowCount()):
             it = self.gaps_table.item(r, 0)
             if it is not None and (it.flags() & Qt.ItemIsUserCheckable) and it.checkState() == Qt.Checked:
-                try:
-                    total += float(it.data(Qt.UserRole + 1) or 0.0)
-                except (TypeError, ValueError):
-                    pass
-        return total
+                rng = it.data(Qt.UserRole + 2)
+                if isinstance(rng, tuple) and len(rng) == 2:
+                    cuts.append([float(rng[0]), float(rng[1])])
+        return sum(b - a for a, b in _merge_cuts(cuts))
+
+    def _on_gap_double_clicked(self, row: int, col: int) -> None:
+        if col == 0 or row < 0:
+            return
+        self.gaps_table.setCurrentCell(row, col)
+        self.edit_selected_gap()
+
+    def edit_selected_gap(self) -> None:
+        """Open a dialog to manually shorten/lengthen the selected gap's cut range."""
+        row = self.gaps_table.currentRow()
+        if row < 0 or self.proc_mode == "scan" or self.cancelling:
+            return
+        f = self._current_gap_file()
+        if f is None:
+            return
+        path = str(f.get("path", ""))
+        if not path or self._cut_job_state(path)[0]:
+            return
+        notes = list(f.get("notes") or [])
+        if row >= len(notes):
+            return
+        n = notes[row]
+        gap_idx = row + 1
+        duration = float(f.get("duration", 0.0) or 0.0)
+        det_s = float(n.get("cut_start", n.get("start", 0.0)) or 0.0)
+        det_e = float(n.get("cut_end", n.get("end", duration)) or duration)
+        fkey = self._file_key(path)
+        cur_s, cur_e = (self._gap_overrides.get(fkey) or {}).get(gap_idx, (det_s, det_e))
+
+        dlg = _GapRangeDialog(
+            self,
+            name=os.path.basename(path),
+            gap_index=gap_idx,
+            duration=duration,
+            det_start=det_s,
+            det_end=det_e,
+            cur_start=cur_s,
+            cur_end=cur_e,
+            tr=self._tr,
+            lang=self.lang,
+            theme=self.theme,
+        )
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        prev_checked = set(self._selected_gap_rows())
+        if dlg.reset_requested:
+            ov_map = self._gap_overrides.get(fkey)
+            if ov_map is not None:
+                ov_map.pop(gap_idx, None)
+                if not ov_map:
+                    self._gap_overrides.pop(fkey, None)
+            if not n.get("cut"):
+                prev_checked.discard(gap_idx)
+        elif dlg.result_range is not None:
+            self._gap_overrides.setdefault(fkey, {})[gap_idx] = dlg.result_range
+            prev_checked.add(gap_idx)
+        else:
+            return
+        self._show_selected_gaps()
+        if 0 <= row < self.gaps_table.rowCount():
+            self.gaps_table.setCurrentCell(row, 5)
+        self.gaps_table.blockSignals(True)
+        for r in range(self.gaps_table.rowCount()):
+            it = self.gaps_table.item(r, 0)
+            if (it is not None and (it.flags() & Qt.ItemIsUserCheckable)
+                    and int(it.data(Qt.UserRole) or (r + 1)) in prev_checked):
+                it.setCheckState(Qt.Checked)
+        self.gaps_table.blockSignals(False)
+        self._update_gap_selection()
 
     def _on_gap_item_changed(self, item) -> None:
         if item is not None and item.column() == 0:
@@ -1467,6 +1724,7 @@ class MainWindow(QMainWindow):
             self.gap_sel_label.setText("")
         can_queue = (self.proc_mode != "scan") and not self.cancelling and (state == "")
         self.remove_gaps_btn.setEnabled(bool(picks) and can_queue)
+        self.edit_gap_btn.setEnabled((self.gaps_table.currentRow() >= 0) and can_queue)
 
     def _current_gap_file(self) -> dict | None:
         row = self.files_table.currentRow()
@@ -1508,13 +1766,20 @@ class MainWindow(QMainWindow):
                 self._tr("dlg_file_missing_cut", path=path))
             return
         notes = list(f.get("notes") or [])
-        if any(i < 1 or i > len(notes) or not notes[i - 1].get("cut") for i in picks):
+        fkey = self._file_key(path)
+        file_overrides = self._gap_overrides.get(fkey) or {}
+        if any(i < 1 or i > len(notes) or (not notes[i - 1].get("cut") and i not in file_overrides) for i in picks):
             QMessageBox.warning(
                 self, self._tr("dlg_invalid_gap_title"), self._tr("dlg_invalid_gap_body"))
             return
-        total_cut = sum(
-            float(notes[i - 1].get("cut_length", notes[i - 1].get("length", 0.0)) or 0.0)
-            for i in picks)
+        eff_cuts = _merge_cuts([
+            list(file_overrides[i]) if i in file_overrides else [
+                float(notes[i - 1].get("cut_start", 0.0)),
+                float(notes[i - 1].get("cut_end", 0.0)),
+            ]
+            for i in picks
+        ])
+        total_cut = sum(b - a for a, b in eff_cuts)
         name = os.path.basename(path)
         stem = Path(path).stem
         old_preview = unique_old_path(path).name
@@ -1552,6 +1817,12 @@ class MainWindow(QMainWindow):
             "--lang", self.lang,
             "--no-report",
         ]
+        ranges_parts = [
+            f"{i}={file_overrides[i][0]:.3f}-{file_overrides[i][1]:.3f}"
+            for i in picks if i in file_overrides
+        ]
+        if ranges_parts:
+            cmd_args += ["--ranges", ",".join(ranges_parts)]
         if max_peak_val is not None:
             cmd_args += ["--max-gap-peak-db", f"{max_peak_val:g}"]
 
@@ -1726,6 +1997,7 @@ class MainWindow(QMainWindow):
                 self._cut_batch_ok += 1
                 self._cut_last_ok_target = job["path"]
                 self._just_cut_keys.add(job["key"])
+                self._gap_overrides.pop(job["key"], None)
                 self._request_report_rebuild()
             else:
                 self._cut_batch_failed += 1
@@ -2046,6 +2318,8 @@ class MainWindow(QMainWindow):
             self.status_label.setText(self._tr("status_scan_cancelled"))
             self.tabs.setCurrentWidget(self.tab_results)
         else:
+            if exit_status == QProcess.NormalExit and exit_code == 0:
+                self._gap_overrides.clear()
             self.load_report()
             if exit_status == QProcess.NormalExit and exit_code == 0:
                 self.progress.setRange(0, 1)

@@ -43,7 +43,8 @@ mcp = FastMCP(
         "3. Call list_results and get_file_gaps to inspect 1-based gap indices.\n"
         "4. Always preview first: preview_cut (batch) or cut_gaps(dry_run=True) (single file).\n"
         "5. Execute only when intended: cut_silence(confirm=True) or cut_gaps(dry_run=False).\n"
-        "Single-file cut_gaps keeps the untouched original as <stem> - old.<ext> ( - old2, ...) "
+        "Single-file cut_gaps supports optional ranges overrides (e.g. {\"1\": \"01:50:00-02:09:00\"}), "
+        "keeps the untouched original as <stem> - old.<ext> ( - old2, ...), "
         "and sets title metadata to the filename stem while preserving artist/contributors and other tags."
     ),
 )
@@ -568,6 +569,7 @@ def cut_silence(
 def cut_gaps(
     path: str,
     gaps: list[int],
+    ranges: dict[str, str] | None = None,
     mode: Literal["smart", "exact"] = "smart",
     encoder: Literal["auto", "nvenc", "x264"] = "auto",
     quality: int = 21,
@@ -580,21 +582,37 @@ def cut_gaps(
 ) -> dict[str, Any]:
     """Remove specific 1-based silence gaps from one scanned file (video or audio).
 
+    Optionally pass ranges to override start/end bounds for selected gaps, e.g.
+    {"1": "01:50:00-02:09:00"} (supports HH:MM:SS, MM:SS, or seconds; overrides
+    allow shortening, lengthening, or cutting a formerly protected/too-short gap).
     Defaults to dry_run=True to show the planned duration and " - old" backup path
     without touching the file. Pass dry_run=False to execute: the untouched
     original is renamed to <stem> - old.<ext> ( - old2, ...), the new file keeps the
     original name with title set to the file stem (preserving original artist/contributors
-    and other tags), and the updated file
-    is re-analyzed unless no_rescan=True.
+    and other tags), and the updated file is re-analyzed unless no_rescan=True.
     """
     if not gaps or any(int(g) < 1 for g in gaps):
         raise ValueError("gaps must be a non-empty list of 1-based positive integers")
     if not (1 <= int(quality) <= 51):
         raise ValueError("quality must be between 1 and 51")
+    picked_set = sorted(set(int(g) for g in gaps))
+    range_parts: list[str] = []
+    if ranges:
+        for k, span in ranges.items():
+            try:
+                idx = int(str(k).strip())
+            except ValueError as exc:
+                raise ValueError(f"invalid gap key {k!r} in ranges") from exc
+            if idx not in picked_set:
+                raise ValueError(f"ranges includes unselected gap {idx}")
+            span_s = str(span or "").strip()
+            if "-" not in span_s:
+                raise ValueError(f"invalid range {span!r} for gap {idx}; use START-END")
+            range_parts.append(f"{idx}={span_s}")
     min_s, pad_s, peak_db = _default_min_and_pad(min_silence, pad, max_gap_peak_db)
     cmd = [
         "cut-gaps", os.path.abspath(path),
-        "--gaps", ",".join(str(int(g)) for g in sorted(set(int(g) for g in gaps))),
+        "--gaps", ",".join(str(g) for g in picked_set),
         "--mode", mode,
         "--encoder", encoder,
         "--quality", str(int(quality)),
@@ -602,6 +620,8 @@ def cut_gaps(
         "--pad", f"{pad_s:g}",
         "--lang", lang,
     ]
+    if range_parts:
+        cmd += ["--ranges", ",".join(range_parts)]
     if peak_db is not None:
         cmd += ["--max-gap-peak-db", f"{peak_db:g}"]
     if dry_run:

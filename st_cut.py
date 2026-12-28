@@ -34,6 +34,7 @@ from st_core import (
     load_all_cache,
     load_cache_entry,
     natural_key,
+    parse_clock,
     plan_workers,
     probe_media,
     save_cache_entry,
@@ -80,6 +81,53 @@ def parse_gap_indices(text: str, count: int) -> list[int]:
     if not out:
         raise ValueError("no gaps selected")
     return sorted(out)
+
+
+def parse_gap_ranges(text: str, count: int, duration: float) -> dict[int, tuple[float, float]]:
+    """Parse manual gap overrides: 'INDEX=START-END,...' (1-based index; HH:MM:SS, MM:SS, or seconds)."""
+    out: dict[int, tuple[float, float]] = {}
+    for raw in str(text or "").split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"invalid range {item!r}; use INDEX=START-END (e.g. 1=01:50:00-02:09:00)")
+        idx_s, span_s = item.split("=", 1)
+        try:
+            idx = int(idx_s.strip())
+        except ValueError as exc:
+            raise ValueError(f"invalid gap number {idx_s.strip()!r} in --ranges") from exc
+        if idx < 1 or idx > count:
+            raise ValueError(f"gap {idx} in --ranges is out of range 1..{count}")
+        if "-" not in span_s:
+            raise ValueError(f"invalid range {span_s.strip()!r} for gap {idx}; use START-END")
+        s_txt, e_txt = span_s.split("-", 1)
+        s = parse_clock(s_txt)
+        e = parse_clock(e_txt)
+        if s >= e:
+            raise ValueError(f"gap {idx} range start must be before end ({s:.3f} >= {e:.3f})")
+        if s > duration or e > duration + 0.05:
+            raise ValueError(f"gap {idx} range exceeds file duration ({fmt_hms(duration)})")
+        s = max(0.0, s)
+        e = min(duration, e)
+        if e - s < 0.2:
+            raise ValueError(f"gap {idx} range is too short ({e - s:.2f}s; minimum 0.2s)")
+        out[idx] = (round(s, 3), round(e, 3))
+    return out
+
+
+def _merge_cuts(cuts: list[list[float]]) -> list[list[float]]:
+    """Sort and merge overlapping cut ranges so durations stay exact."""
+    merged: list[list[float]] = []
+    for c0, c1 in sorted(cuts):
+        c0, c1 = float(c0), float(c1)
+        if c1 <= c0:
+            continue
+        if merged and c0 <= merged[-1][1] + 1e-6:
+            merged[-1][1] = max(merged[-1][1], c1)
+        else:
+            merged.append([round(c0, 3), round(c1, 3)])
+    return merged
 
 
 def _metadata_args(metadata: dict | None) -> list[str]:
@@ -1018,17 +1066,32 @@ def run_cut_gaps_command(args) -> int:
     except ValueError as exc:
         print(f"ERROR: {exc}")
         return 2
+    duration = float(entry["duration"])
+    overrides: dict[int, tuple[float, float]] = {}
+    ranges_arg = getattr(args, "ranges", None)
+    if ranges_arg:
+        try:
+            overrides = parse_gap_ranges(ranges_arg, len(notes), duration)
+        except ValueError as exc:
+            print(f"ERROR: {exc}")
+            return 2
+        extra = sorted(i for i in overrides if i not in picks)
+        if extra:
+            print("ERROR: --ranges includes unselected gap(s): " + ", ".join(str(i) for i in extra))
+            return 2
     picked = [notes[i - 1] for i in picks]
-    blocked = [i for i, n in zip(picks, picked) if not n.get("cut")]
+    blocked = [i for i, n in zip(picks, picked) if not n.get("cut") and i not in overrides]
     if blocked:
         print("ERROR: gap(s) " + ", ".join(str(i) for i in blocked)
               + " cannot be cut (protected or too short).")
         return 2
-    if plan["status"] != "ok":
+    if plan["status"] != "ok" and not overrides:
         print(f"ERROR: this file has no cuttable silence (status: {plan['status']}).")
         return 2
-    cuts = sorted([[n["cut_start"], n["cut_end"]] for n in picked])
-    duration = float(entry["duration"])
+    cuts = _merge_cuts([
+        list(overrides[i]) if i in overrides else [n["cut_start"], n["cut_end"]]
+        for i, n in zip(picks, picked)
+    ])
     segs = keep_segments(duration, cuts)
     if not segs:
         print("ERROR: nothing would be left after cutting the selected gaps.")
@@ -1046,7 +1109,8 @@ def run_cut_gaps_command(args) -> int:
     metadata = {"title": stem}
 
     print(f"File: {src}")
-    print(f"Selected gaps: {', '.join(str(i) for i in picks)} | cut {fmt_hms(cut_s)} | "
+    edited_note = f" (edited: {', '.join(str(i) for i in sorted(overrides))})" if overrides else ""
+    print(f"Selected gaps: {', '.join(str(i) for i in picks)}{edited_note} | cut {fmt_hms(cut_s)} | "
           f"duration {fmt_hms(duration)} -> {fmt_hms(keep_s)}")
     if getattr(args, "dry_run", False):
         print(f"Would keep the old file as: {unique_old_path(src)}")
@@ -1083,7 +1147,7 @@ def run_cut_gaps_command(args) -> int:
     print(f"Old file kept as: {backup}")
     print(f"Metadata: title={stem!r} (original artist/other metadata preserved)")
     append_log("cut_run.log",
-               f"OK {src} -> {target} (selected gaps {picks}, backup {backup})")
+               f"OK {src} -> {target} (selected gaps {picks}{edited_note}, backup {backup})")
 
     if not getattr(args, "no_rescan", False):
         print(f"Re-analyzing updated file: {target}", flush=True)

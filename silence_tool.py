@@ -291,6 +291,8 @@ def build_parser() -> argparse.ArgumentParser:
     gp.add_argument("path", help="media file to edit (must already be scanned)")
     gp.add_argument("--gaps", required=True,
                     help="comma-separated 1-based gap numbers from the report, e.g. 1,3")
+    gp.add_argument("--ranges", default=None,
+                    help="optional manual start/end overrides for selected gaps: INDEX=START-END,... (HH:MM:SS, MM:SS, or seconds)")
     gp.add_argument("--dry-run", action="store_true", help="show what would be removed without touching the file")
     gp.add_argument("--no-rescan", action="store_true", help="do not re-analyze the new file after cutting")
     gp.add_argument("--no-report", action="store_true",

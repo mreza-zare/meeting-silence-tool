@@ -542,6 +542,49 @@ class SmokeTests(unittest.TestCase):
         finally:
             gui_app.REPORTS_DIR, gui_app.REPORT_JSON, gui_app.REPORT_HTML = orig_gui_rep
 
+    def test_parse_clock_and_cut_gaps_manual_ranges(self) -> None:
+        self.assertAlmostEqual(st_core.parse_clock("01:02:03.5"), 3723.5)
+        self.assertAlmostEqual(st_core.parse_clock("12:30"), 750.0)
+        self.assertAlmostEqual(st_core.parse_clock("45.25"), 45.25)
+        self.assertEqual(st_core.fmt_clock_exact(300.4), "00:05:00.4")
+        self.assertEqual(st_core.fmt_clock_exact(1200.0), "00:20:00")
+        with self.assertRaises(ValueError):
+            st_core.parse_clock("01:70:00")
+
+        ov = st_cut.parse_gap_ranges("1=00:00:02-00:00:10", 2, 12.0)
+        self.assertEqual(ov, {1: (2.0, 10.0)})
+        with self.assertRaises(ValueError):
+            st_cut.parse_gap_ranges("1=00:00:09-00:00:05", 2, 12.0)
+        with self.assertRaises(ValueError):
+            st_cut.parse_gap_ranges("1=00:00:05-00:00:20", 2, 12.0)
+        self.assertEqual(st_cut._merge_cuts([[2.0, 6.0], [5.0, 9.0], [10.0, 11.0]]), [[2.0, 9.0], [10.0, 11.0]])
+
+        if not _has_ffmpeg():
+            self.skipTest("ffmpeg not available")
+        src = self.work / "manual.mp3"
+        _run_ff(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=20",
+                 "-c:a", "libmp3lame", "-b:a", "128k", "-id3v2_version", "3", str(src)])
+        st = os.stat(src)
+        info = st_core.probe_media(str(src))
+        st_core.save_cache_entry({
+            "v": st_core.CACHE_VERSION, "ok": True, "key": st_core.cache_key(str(src)),
+            "path": str(src), "size": st.st_size, "mtime": round(st.st_mtime, 3),
+            "params": {"threshold": 0.5, "dead_db": st_core.DEAD_DB},
+            **info, "speech_intervals": [[0.0, 5.0], [11.0, 20.0]],
+            # Mark gap protected so we verify manual override allows cutting it too.
+            "gaps": [[5.0, 11.0, -40.0, -10.0]], "speech_seconds": 14.0,
+        })
+        # Lengthen detected 5..11s gap to 3..15s (cut 12s -> ~8s left).
+        rc = st_cut.run_cut_gaps_command(SimpleNamespace(
+            path=str(src), gaps="1", ranges="1=00:00:03-00:00:15",
+            dry_run=False, no_rescan=True, no_report=True,
+            mode="smart", encoder="auto", quality=21,
+            min_silence=5.0, pad=0.4, max_gap_peak_db=-20.0, lang="en",
+        ))
+        self.assertEqual(rc, 0)
+        new_dur = st_core.probe_media(str(src))["duration"]
+        self.assertTrue(7.5 <= new_dur <= 8.5, f"expected ~8s left after 3..15s cut, got {new_dur:.2f}s")
+
     def test_mcp_server_tools_and_stdio_handshake(self) -> None:
         import mcp_server
 
@@ -593,6 +636,15 @@ class SmokeTests(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             mcp_server.cut_gaps(str(clip), gaps=[0], dry_run=True)
+        with self.assertRaises(ValueError):
+            mcp_server.cut_gaps(str(clip), gaps=[1], ranges={"2": "00:01:00-00:02:00"}, dry_run=True)
+        with self.assertRaises(ValueError):
+            mcp_server.cut_gaps(str(clip), gaps=[1], ranges={"1": "00:01:00"}, dry_run=True)
+        with mock.patch.object(mcp_server, "_run_cli", return_value={"ok": True, "exit_code": 0}) as run_mock:
+            mcp_server.cut_gaps(str(clip), gaps=[1], ranges={"1": "00:05:00-00:12:00"}, dry_run=True)
+            passed_cmd = run_mock.call_args[0][0]
+            self.assertIn("--ranges", passed_cmd)
+            self.assertIn("1=00:05:00-00:12:00", passed_cmd)
 
         # End-to-end stdio JSON-RPC handshake over real pipes.
         proc = subprocess.Popen(
