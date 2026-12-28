@@ -134,10 +134,10 @@ def _install_output(tmp: Path, src: str, target: Path, in_place: bool,
 def nvenc_available() -> bool:
     try:
         r = subprocess.run(
-            [find_bin("ffmpeg"), "-hide_banner", "-loglevel", "error",
-             "-f", "lavfi", "-i", "color=c=black:s=256x144:r=24:d=0.3",
-             "-c:v", "h264_nvenc", "-preset", "p1", "-f", "null", "-"],
-            capture_output=True, timeout=90,
+            [find_bin("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin",
+             "-f", "lavfi", "-i", "color=c=black:s=256x144:r=24",
+             "-frames:v", "1", "-c:v", "h264_nvenc", "-preset", "p1", "-f", "null", "-"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
         )
         return r.returncode == 0
     except Exception:
