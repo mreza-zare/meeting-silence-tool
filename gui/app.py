@@ -20,7 +20,10 @@ APP_DIR = Path(__file__).resolve().parent.parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from st_core import DEFAULT_MIN_SILENCE, discover, find_bin, fmt_clock, fmt_hms, natural_key, read_json  # noqa: E402
+from st_core import (  # noqa: E402
+    DEFAULT_MIN_SILENCE, discover, find_bin, fmt_clock, fmt_hms,
+    natural_key, physical_core_count, read_json,
+)
 from st_cut import unique_old_path  # noqa: E402
 from st_i18n import (  # noqa: E402
     DEFAULT_LANG, LANG_LABELS, SUPPORTED_LANGS, fmt_duration_short,
@@ -42,6 +45,8 @@ REPORT_JSON = REPORTS_DIR / "report.json"
 REPORT_HTML = REPORTS_DIR / "report.html"
 ICON_PATH = APP_DIR / "app.ico"
 
+MAX_CONCURRENT_CUTS = 2
+MAX_CONCURRENT_VIDEO_CUTS = 1
 DEFAULT_THEME = "dark"
 THEMES: dict[str, dict[str, str]] = {
     "dark": {
@@ -411,7 +416,17 @@ class MainWindow(QMainWindow):
         self.out_buf = ""
         self.report: dict | None = None
         self._paths_file: str | None = None
-        self._cut_source_path: str | None = None
+        self._cut_queue: list[dict] = []
+        self._cut_jobs: dict[str, dict] = {}
+        self._report_proc: QProcess | None = None
+        self._report_dirty = False
+        self._report_params: tuple[float, float, float | None, str] | None = None
+        self._cut_batch_total = 0
+        self._cut_batch_ok = 0
+        self._cut_batch_failed = 0
+        self._cut_last_ok_target = ""
+        self._cut_last_exit_code = 0
+        self._just_cut_keys: set[str] = set()
         self._discover_token = 0
         self._discover_threads: list[_DiscoverThread] = []
 
@@ -646,18 +661,7 @@ class MainWindow(QMainWindow):
             self._update_checked_count()
 
         if self.report is not None:
-            sel_file = str((self._current_gap_file() or {}).get("path", ""))
-            sel_gaps = set(self._selected_gap_rows())
-            self._update_summary()
-            self._populate_files()
-            if sel_file and self._select_file_by_path(sel_file) and sel_gaps:
-                self.gaps_table.blockSignals(True)
-                for r in range(self.gaps_table.rowCount()):
-                    it = self.gaps_table.item(r, 0)
-                    if it is not None and (it.flags() & Qt.ItemIsUserCheckable) and int(it.data(Qt.UserRole) or (r + 1)) in sel_gaps:
-                        it.setCheckState(Qt.Checked)
-                self.gaps_table.blockSignals(False)
-                self._update_gap_selection()
+            self._refresh_report_view(preserve_selection=True)
         else:
             self.meta_label.setText(self._tr("gui_no_report_meta"))
             self._set_empty(self._tr("gui_no_report_empty"))
@@ -1116,7 +1120,27 @@ class MainWindow(QMainWindow):
             self.tabs.setCurrentWidget(self.tab_inputs)
 
     # ------------------------------------------------------------- report
-    def load_report(self, sync_spin: bool = False) -> None:
+    def _refresh_report_view(self, *, preserve_selection: bool = False,
+                               skip_gaps_for: set[str] | None = None) -> None:
+        """Refresh summary and tables, optionally preserving the selected file and ticked gaps."""
+        sel_file = str((self._current_gap_file() or {}).get("path", "")) if preserve_selection else ""
+        sel_gaps = set(self._selected_gap_rows()) if preserve_selection else set()
+        self._update_summary()
+        self._populate_files()
+        if preserve_selection and sel_file and self._select_file_by_path(sel_file):
+            skip = skip_gaps_for or set()
+            if sel_gaps and self._file_key(sel_file) not in skip:
+                self.gaps_table.blockSignals(True)
+                for r in range(self.gaps_table.rowCount()):
+                    it = self.gaps_table.item(r, 0)
+                    if (it is not None and (it.flags() & Qt.ItemIsUserCheckable)
+                            and int(it.data(Qt.UserRole) or (r + 1)) in sel_gaps):
+                        it.setCheckState(Qt.Checked)
+                self.gaps_table.blockSignals(False)
+                self._update_gap_selection()
+
+    def load_report(self, sync_spin: bool = False, preserve_selection: bool = False,
+                    skip_gaps_for: set[str] | None = None) -> None:
         data = read_json(REPORT_JSON) if REPORT_JSON.is_file() else None
         self.report = data if isinstance(data, dict) else None
         if self.report is None:
@@ -1138,8 +1162,7 @@ class MainWindow(QMainWindow):
                     self.spin_min.setValue(int(round(mins)))
             except Exception:
                 pass
-        self._update_summary()
-        self._populate_files()
+        self._refresh_report_view(preserve_selection=preserve_selection, skip_gaps_for=skip_gaps_for)
         self._refresh_report_buttons()
 
     def _refresh_report_buttons(self) -> None:
@@ -1407,16 +1430,43 @@ class MainWindow(QMainWindow):
         if item is not None and item.column() == 0:
             self._update_gap_selection()
 
+    def _file_key(self, path: str) -> str:
+        return os.path.normcase(os.path.abspath(path))
+
+    def _max_cut_workers(self) -> int:
+        return max(1, min(MAX_CONCURRENT_CUTS, physical_core_count()))
+
+    def _cut_busy(self) -> bool:
+        return bool(self._cut_jobs or self._cut_queue or self._report_proc is not None)
+
+    def _cut_job_state(self, path: str) -> tuple[str, int]:
+        if not path:
+            return "", 0
+        key = self._file_key(path)
+        if key in self._cut_jobs or key in self._just_cut_keys:
+            return "running", 0
+        for pos, job in enumerate(self._cut_queue, 1):
+            if job["key"] == key:
+                return "queued", pos
+        return "", 0
+
     def _update_gap_selection(self) -> None:
+        cur = self._current_gap_file()
+        state, pos = self._cut_job_state(str((cur or {}).get("path", "")))
         picks = self._selected_gap_rows()
-        if picks:
+        if state == "running":
+            self.gap_sel_label.setText(self._tr("gui_gap_job_running"))
+        elif state == "queued":
+            self.gap_sel_label.setText(self._tr("gui_gap_job_queued", pos=pos))
+        elif picks:
             self.gap_sel_label.setText(self._tr(
                 "gui_gap_sel_count", n=len(picks), dur=fmt_hms(self._selected_gap_cut_seconds())))
         elif self.gaps_table.rowCount() > 0:
             self.gap_sel_label.setText(self._tr("gui_gap_sel_hint"))
         else:
             self.gap_sel_label.setText("")
-        self.remove_gaps_btn.setEnabled(bool(picks) and not self.running)
+        can_queue = (self.proc_mode != "scan") and not self.cancelling and (state == "")
+        self.remove_gaps_btn.setEnabled(bool(picks) and can_queue)
 
     def _current_gap_file(self) -> dict | None:
         row = self.files_table.currentRow()
@@ -1438,8 +1488,8 @@ class MainWindow(QMainWindow):
         return False
 
     def remove_selected_gaps(self) -> None:
-        """Remove the ticked gaps from the selected file via `silence_tool.py cut-gaps`."""
-        if self.running:
+        """Queue selected gaps from one file via `silence_tool.py cut-gaps` (up to 2 concurrent, max 1 video)."""
+        if self.proc_mode == "scan" or self.cancelling:
             return
         picks = self._selected_gap_rows()
         if not picks:
@@ -1450,6 +1500,8 @@ class MainWindow(QMainWindow):
         if f is None:
             return
         path = str(f.get("path", ""))
+        if self._cut_job_state(path)[0]:
+            return
         if not path or not Path(path).is_file():
             QMessageBox.warning(
                 self, self._tr("dlg_file_missing_title"),
@@ -1476,6 +1528,8 @@ class MainWindow(QMainWindow):
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if ans != QMessageBox.Yes:
             return
+        if self.proc_mode == "scan" or self.cancelling or self._cut_job_state(path)[0]:
+            return
 
         params = (self.report or {}).get("params") or {}
         try:
@@ -1483,30 +1537,298 @@ class MainWindow(QMainWindow):
             pad = float(params.get("pad", 0.4))
         except (TypeError, ValueError):
             min_s, pad = DEFAULT_MIN_SILENCE, 0.4
+        max_peak_val: float | None = None
+        max_peak = params.get("max_gap_peak_db")
+        if max_peak is not None:
+            try:
+                max_peak_val = float(max_peak)
+            except (TypeError, ValueError):
+                max_peak_val = None
         cmd_args = [
             "-u", str(SCRIPT), "cut-gaps", path,
             "--gaps", ",".join(str(i) for i in picks),
             "--min-silence", f"{min_s:g}",
             "--pad", f"{pad:g}",
             "--lang", self.lang,
+            "--no-report",
         ]
-        max_peak = params.get("max_gap_peak_db")
-        if max_peak is not None:
-            try:
-                cmd_args += ["--max-gap-peak-db", f"{float(max_peak):g}"]
-            except (TypeError, ValueError):
-                pass
+        if max_peak_val is not None:
+            cmd_args += ["--max-gap-peak-db", f"{max_peak_val:g}"]
+
         self._cleanup_paths_file()
-        self.out_buf = ""
-        self.cancelling = False
-        self.log.clear()
+        if not self._cut_busy():
+            self._cut_batch_total = 0
+            self._cut_batch_ok = 0
+            self._cut_batch_failed = 0
+            self._cut_last_ok_target = ""
+            self._cut_last_exit_code = 0
+            self._just_cut_keys.clear()
+            self._report_dirty = False
+            self.cancelling = False
+            self.log.clear()
+
+        self._report_params = (min_s, pad, max_peak_val, self.lang)
+        job = {
+            "key": self._file_key(path),
+            "path": path,
+            "name": name,
+            "has_video": bool(f.get("has_video")),
+            "picks": list(picks),
+            "cmd_args": cmd_args,
+            "buf": "",
+            "proc": None,
+        }
+        self._cut_queue.append(job)
+        self._cut_batch_total += 1
+        self.proc_mode = "cut"
+        self._set_running(True)
+        self._append_log(f"[queue] {name} (--gaps {','.join(str(i) for i in picks)})")
+        self._pump_cut_queue()
+
+    def _make_qprocess(self) -> QProcess:
+        proc = QProcess(self)
+        proc.setWorkingDirectory(str(APP_DIR))
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONIOENCODING", "utf-8")
+        env.insert("PYTHONUTF8", "1")
+        proc.setProcessEnvironment(env)
+        return proc
+
+    def _kill_qprocess_tree(self, proc: QProcess | None) -> None:
+        if proc is None:
+            return
+        pid = int(proc.processId())
+        if pid > 0:
+            try:
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                subprocess.Popen(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+                return
+            except Exception:
+                pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    def _pump_cut_queue(self) -> None:
+        if self.cancelling or self.proc_mode == "scan":
+            return
+        max_w = self._max_cut_workers()
+        active_videos = sum(1 for j in self._cut_jobs.values() if j["has_video"])
+        idx = 0
+        while idx < len(self._cut_queue) and len(self._cut_jobs) < max_w:
+            cand = self._cut_queue[idx]
+            # Keep at most one video cut-gaps job running to avoid NVMe contention and peak temp doubling.
+            if cand["has_video"] and active_videos >= MAX_CONCURRENT_VIDEO_CUTS:
+                idx += 1
+                continue
+            self._cut_queue.pop(idx)
+            if cand["has_video"]:
+                active_videos += 1
+            self._launch_cut_job(cand)
+        self._update_cut_status()
+        self._update_gap_selection()
+
+    def _launch_cut_job(self, job: dict) -> None:
+        proc = self._make_qprocess()
+        proc.readyReadStandardOutput.connect(lambda j=job: self._on_cut_job_output(j))
+        proc.finished.connect(lambda code, status, j=job: self._on_cut_job_finished(j, code, status))
+        proc.errorOccurred.connect(lambda err, j=job: self._on_cut_job_error(j, err))
+        job["proc"] = proc
+        self._cut_jobs[job["key"]] = job
         self._append_log(
-            f"$ python silence_tool.py cut-gaps \"{name}\" --gaps {','.join(str(i) for i in picks)} "
-            f"--min-silence {min_s:g} --pad {pad:g}")
-        self._append_log("")
-        self._start_cli("cut", cmd_args, self._on_cut_finished,
-                        status=self._tr("status_cutting", n=len(picks), name=name),
-                        cut_source=path)
+            f"$ [{job['name']}] python silence_tool.py cut-gaps \"{job['name']}\" "
+            f"--gaps {','.join(str(i) for i in job['picks'])} --no-report")
+        proc.start(sys.executable, job["cmd_args"])
+
+    def _update_cut_status(self) -> None:
+        if self.cancelling or self.proc_mode != "cut":
+            return
+        active = len(self._cut_jobs)
+        queued = len(self._cut_queue)
+        done = self._cut_batch_ok + self._cut_batch_failed
+        total = self._cut_batch_total
+        if total == 1 and active == 1 and queued == 0:
+            job = next(iter(self._cut_jobs.values()))
+            self.progress.setRange(0, 0)
+            self.status_label.setText(self._tr("status_cutting", n=len(job["picks"]), name=job["name"]))
+            return
+        if active or queued or self._report_proc is not None:
+            if done > 0 and total > 0:
+                self.progress.setRange(0, total)
+                self.progress.setValue(done)
+            else:
+                self.progress.setRange(0, 0)
+            self.status_label.setText(self._tr(
+                "status_cut_progress", active=active, queued=queued, done=done, total=total))
+
+    def _on_cut_job_output(self, job: dict) -> None:
+        proc = job.get("proc")
+        if proc is None:
+            return
+        raw = bytes(proc.readAllStandardOutput())
+        if not raw:
+            return
+        job["buf"] += raw.decode("utf-8", "replace")
+        while "\n" in job["buf"]:
+            line, job["buf"] = job["buf"].split("\n", 1)
+            text = line.rstrip("\r")
+            self._append_log(f"[{job['name']}] {text}")
+            if self._cut_batch_total == 1 and not self.cancelling:
+                if text.startswith("Re-analyzing updated file"):
+                    self.status_label.setText(self._tr("status_cut_reanalyze"))
+                elif text.startswith("Updated analysis saved"):
+                    self.status_label.setText(self._tr("status_cut_saved"))
+
+    def _on_cut_job_error(self, job: dict, err) -> None:
+        if err != QProcess.FailedToStart or job["key"] not in self._cut_jobs:
+            return
+        proc = job.get("proc")
+        self._cut_jobs.pop(job["key"], None)
+        job["proc"] = None
+        if proc is not None:
+            proc.deleteLater()
+        self._cut_batch_failed += 1
+        self._append_log(f"[{job['name']}] {self._tr('status_start_failed')}")
+        self._pump_cut_queue()
+        self._maybe_finish_cut_batch()
+
+    def _resolve_cut_target_path(self, src: str) -> str:
+        if src and Path(src).is_file():
+            return src
+        if src and self.report:
+            src_p = Path(src)
+            for f in (self.report or {}).get("files") or []:
+                p = Path(str(f.get("path", "")))
+                if (os.path.normcase(str(p.parent)) == os.path.normcase(str(src_p.parent))
+                        and p.stem == src_p.stem and p.is_file()):
+                    return str(p)
+        return ""
+
+    def _on_cut_job_finished(self, job: dict, exit_code: int, exit_status) -> None:
+        if job["key"] not in self._cut_jobs:
+            return
+        self._on_cut_job_output(job)
+        if job["buf"].strip():
+            self._append_log(f"[{job['name']}] {job['buf'].rstrip(chr(13))}")
+            job["buf"] = ""
+        proc = job.get("proc")
+        self._cut_jobs.pop(job["key"], None)
+        job["proc"] = None
+        if proc is not None:
+            proc.deleteLater()
+
+        if not self.cancelling:
+            if exit_status == QProcess.NormalExit and exit_code == 0:
+                self._cut_batch_ok += 1
+                self._cut_last_ok_target = job["path"]
+                self._just_cut_keys.add(job["key"])
+                self._request_report_rebuild()
+            else:
+                self._cut_batch_failed += 1
+                self._cut_last_exit_code = exit_code
+        self._pump_cut_queue()
+        self._maybe_finish_cut_batch()
+
+    def _request_report_rebuild(self) -> None:
+        if self.cancelling or self._report_params is None:
+            return
+        if self._report_proc is not None:
+            self._report_dirty = True
+            return
+        min_s, pad, max_peak, lang = self._report_params
+        cmd_args = [
+            "-u", str(SCRIPT), "report",
+            "--min-silence", f"{min_s:g}",
+            "--pad", f"{pad:g}",
+            "--lang", lang,
+        ]
+        if max_peak is not None:
+            cmd_args += ["--max-gap-peak-db", f"{max_peak:g}"]
+        proc = self._make_qprocess()
+        proc.finished.connect(self._on_report_finished)
+        proc.errorOccurred.connect(self._on_report_error)
+        self._report_proc = proc
+        proc.start(sys.executable, cmd_args)
+
+    def _on_report_error(self, err) -> None:
+        if err != QProcess.FailedToStart or self._report_proc is None:
+            return
+        proc = self._report_proc
+        self._report_proc = None
+        proc.deleteLater()
+        self._report_dirty = False
+        self._maybe_finish_cut_batch()
+
+    def _on_report_finished(self, exit_code: int, exit_status) -> None:
+        if self._report_proc is None:
+            return
+        proc = self._report_proc
+        self._report_proc = None
+        proc.deleteLater()
+        if not self.cancelling and exit_status == QProcess.NormalExit and exit_code == 0:
+            skip_keys = set(self._just_cut_keys)
+            self._just_cut_keys.clear()
+            self.load_report(preserve_selection=True, skip_gaps_for=skip_keys)
+        if self._report_dirty and not self.cancelling:
+            self._report_dirty = False
+            self._request_report_rebuild()
+            return
+        self._update_cut_status()
+        self._maybe_finish_cut_batch()
+
+    def _maybe_finish_cut_batch(self) -> None:
+        if self._cut_jobs or self._cut_queue or self._report_proc is not None:
+            return
+        if self.proc_mode != "cut":
+            return
+        total = self._cut_batch_total
+        ok = self._cut_batch_ok
+        failed = self._cut_batch_failed
+        cancelled = self.cancelling
+        last_src = self._cut_last_ok_target
+        last_code = self._cut_last_exit_code
+        self._cut_batch_total = 0
+        self._cut_batch_ok = 0
+        self._cut_batch_failed = 0
+        self._cut_last_ok_target = ""
+        self._just_cut_keys.clear()
+        self._report_dirty = False
+        self.cancelling = False
+        self.proc_mode = None
+        self._set_running(False)
+        self.stop_btn.setEnabled(False)
+        self.progress.setRange(0, 1)
+        self.progress.setValue(1 if (ok > 0 and not cancelled) else 0)
+
+        if cancelled:
+            self.load_report(preserve_selection=True)
+            self.status_label.setText(self._tr(
+                "status_cut_batch_cancelled" if total > 1 else "status_cut_cancelled"))
+        elif total == 1 and ok == 1:
+            target = self._resolve_cut_target_path(last_src)
+            selected = False
+            if target:
+                selected = self._select_file_by_path(target)
+                if not selected and not self.show_all_cb.isChecked():
+                    self.show_all_cb.setChecked(True)
+                    selected = self._select_file_by_path(target)
+            msg = self._tr("status_cut_done", name=os.path.basename(target or last_src))
+            if target and not selected:
+                msg += self._tr("status_cut_done_missing")
+            self.status_label.setText(msg)
+        elif total == 1:
+            self.status_label.setText(self._tr("status_cut_failed", code=last_code))
+            self.tabs.setCurrentWidget(self.tab_log)
+        else:
+            self.status_label.setText(self._tr("status_cut_batch_done", ok=ok, failed=failed))
+            if failed > 0 and ok == 0:
+                self.tabs.setCurrentWidget(self.tab_log)
+        self._save_settings()
+        self._update_gap_selection()
 
     # ------------------------------------------------------------- scanning
     def _append_log(self, line: str) -> None:
@@ -1575,41 +1897,24 @@ class MainWindow(QMainWindow):
                         status=self._tr("status_scanning_search"))
 
     def _start_cli(self, mode: str, cmd_args: list[str], on_finished,
-                   *, status: str, cut_source: str | None = None) -> None:
-        self.proc = QProcess(self)
-        self.proc.setWorkingDirectory(str(APP_DIR))
-        self.proc.setProcessChannelMode(QProcess.MergedChannels)
-        env = QProcessEnvironment.systemEnvironment()
-        env.insert("PYTHONIOENCODING", "utf-8")
-        env.insert("PYTHONUTF8", "1")
-        self.proc.setProcessEnvironment(env)
+                   *, status: str) -> None:
+        self.proc = self._make_qprocess()
         self.proc.readyReadStandardOutput.connect(self._on_proc_output)
         self.proc.finished.connect(on_finished)
         self.proc.errorOccurred.connect(self._on_proc_error)
         self.proc_mode = mode
-        self._cut_source_path = cut_source
         self._set_running(True)
         self.progress.setRange(0, 0)
         self.status_label.setText(status)
         self.proc.start(sys.executable, cmd_args)
 
     def _kill_proc_tree(self) -> None:
-        if self.proc is None:
-            return
-        pid = int(self.proc.processId())
-        if pid > 0:
-            try:
-                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                subprocess.Popen(
-                    ["taskkill", "/PID", str(pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
-                return
-            except Exception:
-                pass
-        try:
-            self.proc.kill()
-        except Exception:
-            pass
+        self._kill_qprocess_tree(self.proc)
+
+    def _kill_all_cut_procs(self) -> None:
+        for job in list(self._cut_jobs.values()):
+            self._kill_qprocess_tree(job.get("proc"))
+        self._kill_qprocess_tree(self._report_proc)
 
     def _set_running(self, running: bool) -> None:
         self.running = running
@@ -1686,14 +1991,22 @@ class MainWindow(QMainWindow):
                 self.proc = None
 
     def stop_scan(self) -> None:
-        if not self.running or self.proc is None:
+        if not self.running:
+            return
+        if self.proc_mode == "cut":
+            self.cancelling = True
+            self.stop_btn.setEnabled(False)
+            self._cut_queue.clear()
+            self._report_dirty = False
+            self.status_label.setText(self._tr("status_stopping_cut"))
+            self._kill_all_cut_procs()
+            self._maybe_finish_cut_batch()
+            return
+        if self.proc is None:
             return
         self.cancelling = True
         self.stop_btn.setEnabled(False)
-        if self.proc_mode == "cut":
-            self.status_label.setText(self._tr("status_stopping_cut"))
-        else:
-            self.status_label.setText(self._tr("status_stopping_scan"))
+        self.status_label.setText(self._tr("status_stopping_scan"))
         self._kill_proc_tree()
 
     def _rebuild_report_after_cancel(self) -> None:
@@ -1758,64 +2071,6 @@ class MainWindow(QMainWindow):
             self.proc.deleteLater()
             self.proc = None
 
-    def _on_cut_finished(self, exit_code: int, exit_status) -> None:
-        if self.proc is not None:
-            self._on_proc_output()
-            if self.out_buf.strip():
-                self._handle_line(self.out_buf.rstrip("\r"))
-                self.out_buf = ""
-        self._cleanup_paths_file()
-        cancelled = self.cancelling
-        self.cancelling = False
-        self.proc_mode = None
-        self._set_running(False)
-        self.stop_btn.setEnabled(False)
-        if self.proc is not None:
-            self.proc.deleteLater()
-            self.proc = None
-
-        src = self._cut_source_path or ""
-        self._cut_source_path = None
-        ok = (not cancelled and exit_status == QProcess.NormalExit and exit_code == 0)
-        if ok:
-            self.load_report()
-            target = src if src and Path(src).is_file() else ""
-            if not target and src:
-                # container extension may change (e.g. .aac -> .m4a): find same stem in the same folder
-                src_p = Path(src)
-                for f in (self.report or {}).get("files") or []:
-                    p = Path(str(f.get("path", "")))
-                    if (os.path.normcase(str(p.parent)) == os.path.normcase(str(src_p.parent))
-                            and p.stem == src_p.stem and p.is_file()):
-                        target = str(p)
-                        break
-            selected = False
-            if target:
-                # If the cut file has no remaining long gaps it is hidden by default;
-                # show all files so the user still sees the edited file selected.
-                selected = self._select_file_by_path(target)
-                if not selected and not self.show_all_cb.isChecked():
-                    self.show_all_cb.setChecked(True)
-                    selected = self._select_file_by_path(target)
-            self.progress.setRange(0, 1)
-            self.progress.setValue(1)
-            name = os.path.basename(target or src)
-            msg = self._tr("status_cut_done", name=name)
-            if target and not selected:
-                msg += self._tr("status_cut_done_missing")
-            self.status_label.setText(msg)
-        else:
-            self.progress.setRange(0, 1)
-            self.progress.setValue(0)
-            if cancelled:
-                self.load_report()
-                self.status_label.setText(self._tr("status_cut_cancelled"))
-            else:
-                # Leave the report table and ticked gaps untouched so the user can retry.
-                self.status_label.setText(self._tr("status_cut_failed", code=exit_code))
-                self.tabs.setCurrentWidget(self.tab_log)
-        self._save_settings()
-
     # ------------------------------------------------------------- actions
     def play_gap(self, path: str, start: float) -> None:
         """Open the media file in VLC (preferred) starting at the gap's start time."""
@@ -1873,7 +2128,7 @@ class MainWindow(QMainWindow):
         event.ignore()
 
     def closeEvent(self, event) -> None:
-        if self.running and self.proc is not None:
+        if self.running and (self.proc is not None or self._cut_busy()):
             what = self._tr("what_cut") if self.proc_mode == "cut" else self._tr("what_scan")
             ans = QMessageBox.question(
                 self, self._tr("dlg_close_title", what=what),
@@ -1883,7 +2138,10 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self.cancelling = True
+            self._cut_queue.clear()
+            self._report_dirty = False
             self._kill_proc_tree()
+            self._kill_all_cut_procs()
         for th in list(self._discover_threads):
             th.wait(500)
         self._save_settings()

@@ -1093,11 +1093,12 @@ def run_cut_gaps_command(args) -> int:
             print(f"Updated analysis saved ({fmt_hms(new_entry['duration'])}).")
         else:
             print(f"[warn] could not analyze the updated file: {new_entry.get('error')}")
-    try:
-        from st_report import generate_report
-        stats = generate_report(args.min_silence, args.pad, args.max_gap_peak_db, thr,
-                                lang=getattr(args, "lang", "en"))
-        print(f"Report rebuilt: {REPORTS_DIR / 'report.html'} ({stats['total_files']} files)")
-    except Exception as exc:  # noqa: BLE001
-        print(f"[warn] report rebuild failed: {exc}")
+    if not getattr(args, "no_report", False):
+        try:
+            from st_report import generate_report
+            stats = generate_report(args.min_silence, args.pad, args.max_gap_peak_db, thr,
+                                    lang=getattr(args, "lang", "en"))
+            print(f"Report rebuilt: {REPORTS_DIR / 'report.html'} ({stats['total_files']} files)")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] report rebuild failed: {exc}")
     return 0

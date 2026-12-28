@@ -293,6 +293,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="comma-separated 1-based gap numbers from the report, e.g. 1,3")
     gp.add_argument("--dry-run", action="store_true", help="show what would be removed without touching the file")
     gp.add_argument("--no-rescan", action="store_true", help="do not re-analyze the new file after cutting")
+    gp.add_argument("--no-report", action="store_true",
+                    help="do not rebuild reports after cutting (useful when queuing multiple jobs)")
     gp.add_argument("--mode", choices=["smart", "exact"], default="smart",
                     help="smart = lossless stream copy aligned to keyframes (default); exact = re-encode for exact cut points")
     gp.add_argument("--encoder", choices=["auto", "nvenc", "x264"], default="auto",

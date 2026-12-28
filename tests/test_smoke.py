@@ -436,11 +436,12 @@ class SmokeTests(unittest.TestCase):
             "gaps": [[3.0, 9.0, -70.0, -65.0]], "speech_seconds": 6.0,
         })
         rc = st_cut.run_cut_gaps_command(SimpleNamespace(
-            path=str(src), gaps="1", dry_run=False, no_rescan=True,
+            path=str(src), gaps="1", dry_run=False, no_rescan=True, no_report=True,
             mode="smart", encoder="auto", quality=21,
             min_silence=5.0, pad=0.4, max_gap_peak_db=None, lang="en",
         ))
         self.assertEqual(rc, 0)
+        self.assertFalse((st_report.REPORTS_DIR / "report.html").exists())
         backup = self.work / "Session 03 - old.mp3"
         self.assertTrue(backup.is_file())
         self.assertEqual(backup.read_bytes(), orig_bytes)
@@ -473,6 +474,73 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(vbr_res["status"], "ok")
         self.assertTrue(vbr_res.get("smart"))
         self.assertLess(Path(vbr_res["target"]).stat().st_size, vbr_sz)
+
+    def test_gui_cut_queue_bounds_video_and_allows_audio_overlap(self) -> None:
+        from PyQt5.QtWidgets import QApplication
+        import gui.app as gui_app
+
+        _ = QApplication.instance() or QApplication([])
+        orig_gui_rep = (gui_app.REPORTS_DIR, gui_app.REPORT_JSON, gui_app.REPORT_HTML)
+        gui_app.REPORTS_DIR = st_report.REPORTS_DIR
+        gui_app.REPORT_JSON = st_report.REPORTS_DIR / "report.json"
+        gui_app.REPORT_HTML = st_report.REPORTS_DIR / "report.html"
+        win = gui_app.MainWindow()
+        try:
+            launched: list[str] = []
+
+            def _fake_launch(job: dict) -> None:
+                job["proc"] = object()
+                win._cut_jobs[job["key"]] = job
+                launched.append(job["name"])
+
+            def _make_job(name: str, has_video: bool) -> dict:
+                p = str(self.work / name)
+                return {
+                    "key": win._file_key(p), "path": p, "name": name,
+                    "has_video": has_video, "picks": [1], "cmd_args": [],
+                    "buf": "", "proc": None,
+                }
+
+            with (
+                mock.patch.object(win, "_max_cut_workers", return_value=2),
+                mock.patch.object(win, "_launch_cut_job", side_effect=_fake_launch),
+            ):
+                win.proc_mode = "cut"
+                win._cut_queue = [
+                    _make_job("v1.mp4", True),
+                    _make_job("v2.mp4", True),
+                    _make_job("a1.mp3", False),
+                    _make_job("a2.mp3", False),
+                ]
+                win._cut_batch_total = 4
+                win._pump_cut_queue()
+                # Video v1 runs alongside audio a1 (v2 waits, no head-of-line blocking).
+                self.assertEqual(launched, ["v1.mp4", "a1.mp3"])
+                self.assertEqual(win._cut_job_state(str(self.work / "v1.mp4")), ("running", 0))
+                self.assertEqual(win._cut_job_state(str(self.work / "v2.mp4")), ("queued", 1))
+                self.assertEqual(win._cut_job_state(str(self.work / "a2.mp3")), ("queued", 2))
+
+                # Finishing a1 starts a2 while v1 is still active (v2 still waits).
+                win._cut_jobs.pop(win._file_key(str(self.work / "a1.mp3")))
+                win._pump_cut_queue()
+                self.assertEqual(launched, ["v1.mp4", "a1.mp3", "a2.mp3"])
+
+                # Finishing v1 starts v2.
+                win._cut_jobs.pop(win._file_key(str(self.work / "v1.mp4")))
+                win._pump_cut_queue()
+                self.assertEqual(launched, ["v1.mp4", "a1.mp3", "a2.mp3", "v2.mp4"])
+
+                # Key awaiting report reload is still treated as running to block duplicate enqueue.
+                k_wait = win._file_key(str(self.work / "a1.mp3"))
+                win._just_cut_keys.add(k_wait)
+                self.assertEqual(win._cut_job_state(str(self.work / "a1.mp3")), ("running", 0))
+            win._cut_jobs.clear()
+            win._cut_queue.clear()
+            win._just_cut_keys.clear()
+            win.proc_mode = None
+            win.close()
+        finally:
+            gui_app.REPORTS_DIR, gui_app.REPORT_JSON, gui_app.REPORT_HTML = orig_gui_rep
 
     def test_mcp_server_tools_and_stdio_handshake(self) -> None:
         import mcp_server
