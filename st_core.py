@@ -472,6 +472,8 @@ def cache_valid(entry, path: str, st: os.stat_result, threshold: float) -> bool:
 # ----------------------------------------------------------------------------
 
 _OLD_BACKUP_RE = re.compile(r" - old(?:[2-9]|[1-9]\d+)?$", re.IGNORECASE)
+# Ignore backup/sample folders created by media-archive-compressor
+EXCLUDED_ARCHIVE_DIRS = {"_backup_originals", "_test_comparison", "_profile_samples"}
 
 
 def is_old_backup(path: str) -> bool:
@@ -567,6 +569,7 @@ def discover(roots: list[str], follow_shortcuts: bool = True) -> list[str]:
                     sub for sub in dn
                     if not sub.startswith(".")
                     and sub not in ("$RECYCLE.BIN", "System Volume Information")
+                    and sub not in EXCLUDED_ARCHIVE_DIRS
                     and os.path.normcase(os.path.realpath(os.path.join(dp, sub))) not in visited_dirs
                 ]
                 for f in fn:

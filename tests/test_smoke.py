@@ -920,6 +920,14 @@ class SmokeTests(unittest.TestCase):
         no_sc = {Path(p).name for p in st_core.discover([str(root)], follow_shortcuts=False)}
         self.assertEqual(no_sc, {"direct.mp4"})
 
+        # Companion media-archive-compressor backup/sample folders must be skipped
+        for skip_dir in ("_backup_originals", "_test_comparison", "_profile_samples"):
+            d = root / skip_dir
+            d.mkdir()
+            (d / "ignore.mp4").write_bytes(b"skip")
+        after_excl = {Path(p).name for p in st_core.discover([str(root)], follow_shortcuts=False)}
+        self.assertEqual(after_excl, {"direct.mp4"})
+
     def test_gui_auto_reloads_external_report_change(self) -> None:
         from PyQt5.QtWidgets import QApplication
         import gui.app as gui_app

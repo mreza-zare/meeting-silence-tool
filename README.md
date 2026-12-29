@@ -282,3 +282,11 @@ python -m unittest discover -s tests -v
 - **Stale report:** Reports are always built from all caches in `reports\cache`; after an in-place cut, caches of cut files move to `reports\cache\cut_done`.
 - **GUI will not launch:** `MeetingSilenceTool.exe` launches `gui\app.py` via `pythonw.exe` and PyQt5. If Python moved, set `MEETING_SILENCE_PYTHONW` to the new `pythonw.exe` path (rebuild instructions are in `docs/architecture.md`).
 - **Some files missing in the GUI:** Check the **Selected folder only** and **Show files without silence too** checkboxes. The full list is always in `reports\report.html` and the CSV files.
+
+## Companion 4-Repo Media Suite
+
+`meeting-silence-tool` works seamlessly with three companion MCP-enabled repositories:
+1. **`meeting-silence-tool`** (this repo) — detects and cuts long no-speech gaps first (and automatically skips `_backup_originals`, `_test_comparison`, and `_profile_samples` directories).
+2. **`compression-calculator`** — estimates post-cut sizes with calibrated `P10–P90` bands.
+3. **`media-archive-compressor`** — compresses video and audio archives (and automatically ignores `<stem> - old.<ext>` / `- old2` backups created here).
+4. **`thermal-guard`** — monitors CPU/GPU/SSD/battery health and guards `ffmpeg.exe` across both `meeting-silence-tool` and `media-archive-compressor`.
