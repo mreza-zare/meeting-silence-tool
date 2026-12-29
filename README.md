@@ -290,3 +290,7 @@ python -m unittest discover -s tests -v
 2. **`compression-calculator`** — estimates post-cut sizes with calibrated `P10–P90` bands.
 3. **`media-archive-compressor`** — compresses video and audio archives (and automatically ignores `<stem> - old.<ext>` / `- old2` backups created here).
 4. **`thermal-guard`** — monitors CPU/GPU/SSD/battery health and guards `ffmpeg.exe` across both `meeting-silence-tool` and `media-archive-compressor`.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE). The bundled `silero_vad.onnx` model remains under its MIT License; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

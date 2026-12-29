@@ -9,6 +9,7 @@ Audience: users, maintainers, and coding agents. This index lists every project 
 | [product.md](product.md) | Goal, users, capabilities (including the desktop GUI and languages), core workflows, observable rules, and limits | Users and contributors; when evaluating or changing behavior |
 | [architecture.md](architecture.md) | Components (CLI, i18n, GUI, launcher), responsibilities, data flow, persisted state, dependencies, boundaries, and error behavior | Contributors and agents; before modifying code |
 | [decisions.md](decisions.md) | Durable decisions and rationale (`D1`–`D8`): default `smart` cutting, VAD settings, thin GUI over CLI, scan resource management, selective gap removal with ` - old` backup and `title` metadata (preserving `artist`/contributors), cut speed optimizations, lightweight i18n, and queued GUI gap removal | Maintainers; before high-risk changes |
+| [LICENSE](../LICENSE) | MIT License for this repository (bundled `silero_vad.onnx` stays under its MIT License in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)) | Users and contributors; licensing and redistribution |
 
 Notes:
 - `reports/` and `output/` are runtime outputs, not project documentation; they are gitignored and never committed to this public repository.
