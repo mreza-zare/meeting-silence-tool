@@ -249,6 +249,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "status_cut_batch_done": "Done: {ok} file(s) shortened ({failed} failed).",
         "status_cut_batch_cancelled": "Stopped: active removals terminated and queue cleared. Originals are untouched (or kept with “ - old” if already moved).",
         "status_play_exact": "Playing “{name}” from {time} with {player}…",
+        "status_report_reloaded": "Report updated externally; view refreshed.",
         "status_play_default": "VLC not found or failed; opened “{name}” in the default player from the start (jump to {time}).",
     },
 
@@ -468,6 +469,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "status_cut_batch_done": "انجام شد: {ok} فایل کوتاه شد ({failed} ناموفق).",
         "status_cut_batch_cancelled": "متوقف شد: پردازش‌های در حال اجرا قطع و صف خالی شد. نسخه‌های اصلی دست‌نخورده‌اند (یا با « - old» حفظ شده‌اند).",
         "status_play_exact": "پخش «{name}» از {time} با {player}…",
+        "status_report_reloaded": "گزارش از بیرون (مثل MCP یا CLI) به‌روز شد و نمایش تازه شد.",
         "status_play_default": "VLC پیدا یا اجرا نشد؛ «{name}» با پخش‌کننده پیش‌فرض از ابتدا باز شد (برای دیدن این بازه به {time} بروید).",
     },
 
@@ -687,6 +689,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "status_cut_batch_done": "اكتمل: تم قصّ {ok} ملف ({failed} فشل).",
         "status_cut_batch_cancelled": "تم الإيقاف: أُوقفت العمليات الجارية وأُفرغت قائمة الانتظار. الأصول دون تعديل (أو محفوظة مع « - old»).",
         "status_play_exact": "تشغيل «{name}» من {time} بواسطة {player}…",
+        "status_report_reloaded": "تم تحديث التقرير خارجيًا وأُعيد تحميل العرض.",
         "status_play_default": "لم يُعثر على VLC أو تعذّر تشغيله؛ فُتح «{name}» بالمشغّل الافتراضي من البداية (انتقل إلى {time}).",
     },
 }

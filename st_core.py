@@ -12,7 +12,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -309,12 +311,85 @@ def read_json(path: Path, default=None):
         return default
 
 
-def write_json(path: Path, data) -> None:
+def write_text_atomic(path: Path, text: str, encoding: str = "utf-8") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "w", encoding=encoding, newline="") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def write_json(path: Path, data) -> None:
+    write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+@contextmanager
+def file_lock(name: str, timeout: float = 60.0):
+    """OS-backed cross-process lock under REPORTS_DIR/.locks (auto-released on crash/kill)."""
+    lock_dir = REPORTS_DIR / ".locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    path = lock_dir / f"{name}.lock"
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR)
+    locked = False
+    try:
+        if os.fstat(fd).st_size == 0:
+            try:
+                os.write(fd, b"\0")
+            except OSError:
+                pass
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"lock busy: {name}") from exc
+                time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def update_scan_errors(resolved: set[str], failed: dict[str, dict]) -> dict:
+    """Merge per-session scan error deltas safely across concurrent processes."""
+    with file_lock("scan_errors", timeout=30.0):
+        current = read_json(SCAN_ERRORS_FILE, {})
+        if not isinstance(current, dict):
+            current = {}
+        for p in resolved:
+            current.pop(p, None)
+        current.update(failed)
+        write_json(SCAN_ERRORS_FILE, current)
+        return current
 
 
 def append_log(name: str, line: str) -> None:

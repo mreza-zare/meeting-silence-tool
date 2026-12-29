@@ -48,9 +48,8 @@ from st_core import (
     now_iso,
     plan_workers,
     prune_missing_cache,
-    read_json,
     save_cache_entry,
-    write_json,
+    update_scan_errors,
 )
 from st_i18n import DEFAULT_LANG, SUPPORTED_LANGS
 
@@ -146,7 +145,8 @@ def cmd_scan(args) -> int:
     print(f"Report params: min silence = {args.min_silence:g}s, pad = {args.pad:g}s, VAD threshold = {threshold:g}")
     sys.stdout.flush()
 
-    errors = read_json(SCAN_ERRORS_FILE, {}) or {}
+    resolved_ok: set[str] = set()
+    new_errors: dict[str, dict] = {}
     t0 = time.time()
     last_report = t0
     if pending:
@@ -172,7 +172,9 @@ def cmd_scan(args) -> int:
                 if res.get("ok"):
                     ok += 1
                     save_cache_entry(res)
-                    errors.pop(os.path.abspath(p), None)
+                    ap = os.path.abspath(p)
+                    resolved_ok.add(ap)
+                    new_errors.pop(ap, None)
                     gaps = [g for g in res.get("gaps", []) if (float(g[1]) - float(g[0])) >= args.min_silence - 1e-6]
                     gaps_s = sum(float(g[1]) - float(g[0]) for g in gaps)
                     eta = (time.time() - t0) / max(done_bytes, 1) * max(pending_bytes - done_bytes, 0)
@@ -183,11 +185,12 @@ def cmd_scan(args) -> int:
                 else:
                     fail += 1
                     ap = os.path.abspath(p)
-                    errors[ap] = {"error": res.get("error", "unknown error"), "at": now_iso()}
+                    resolved_ok.discard(ap)
+                    new_errors[ap] = {"error": res.get("error", "unknown error"), "at": now_iso()}
                     print(f"[{done}/{total_pending}] FAIL {res.get('elapsed', 0):.1f}s | {res.get('error')} | {p}")
                     append_log("scan.log", f"[{done}/{total_pending}] FAIL {p}: {res.get('error')}")
                 if done == total_pending or (time.time() - last_report) >= 30.0:
-                    write_json(SCAN_ERRORS_FILE, errors)
+                    update_scan_errors(resolved_ok, new_errors)
                     try:
                         from st_report import generate_report
                         generate_report(args.min_silence, args.pad, args.max_gap_peak_db, threshold, lang=args.lang)
@@ -202,7 +205,7 @@ def cmd_scan(args) -> int:
         finally:
             if not interrupted:
                 ex.shutdown(wait=True)
-        write_json(SCAN_ERRORS_FILE, errors)
+        update_scan_errors(resolved_ok, new_errors)
         print(f"Analysis done in {fmt_hms(time.time() - t0)}: {ok} analyzed, {fail} failed, {cached} cached.")
     else:
         print("Nothing new to analyze.")

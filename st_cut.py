@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import os
 import shutil
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,6 +30,7 @@ from st_core import (
     cache_path_for,
     cache_valid,
     ensure_dirs,
+    file_lock,
     find_bin,
     fmt_hms,
     keep_segments,
@@ -38,6 +41,7 @@ from st_core import (
     plan_workers,
     probe_media,
     save_cache_entry,
+    write_text_atomic,
 )
 
 _LOG_LOCK = threading.Lock()
@@ -46,8 +50,8 @@ _NVENC_OK: bool | None = None
 
 
 def append_cut_log(record: dict) -> None:
-    """Append one JSON object per line (valid JSONL, timestamp is inside the record)."""
-    with _LOG_LOCK:
+    """Append one JSON object per line (safe across threads and processes)."""
+    with _LOG_LOCK, file_lock("cut_log", timeout=15.0):
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
         with open(LOGS_DIR / "cut_log.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -749,18 +753,29 @@ def cut_one(entry: dict, plan: dict, args, encoder: str | None = None, *,
     spec = output_spec(entry)
     if target is None:
         spec, target = _task_target(entry, args)
-    if getattr(args, "mode", "smart") == "smart" and spec["kind"] in ("video", "mp3"):
-        res = cut_one_smart(entry, plan, args, spec, target,
-                            replace_mode=replace_mode, metadata=metadata)
-        if res.get("status") != "fallback":
-            return res
-        print(f"  [smart copy unavailable -> exact re-encode] {res.get('error')}")
-    enc = encoder if encoder is not None else (
-        resolve_encoder(getattr(args, "encoder", "auto")) if spec["kind"] == "video" else "x264"
-    )
-    return cut_one_exact(entry, plan, args, enc, target=target,
-                         replace_mode=replace_mode, metadata=metadata,
-                         show_progress=show_progress)
+    # Lock source and target in sorted key order so concurrent GUI/CLI/MCP calls cannot collide.
+    lock_keys = sorted({cache_key(entry["path"]), cache_key(str(target))})
+    with ExitStack() as stack:
+        try:
+            for lk in lock_keys:
+                stack.enter_context(file_lock(f"media_{lk}", timeout=0.0))
+        except TimeoutError:
+            return {
+                "status": "fail",
+                "error": "file is currently being processed by another instance (GUI, CLI, or MCP)",
+            }
+        if getattr(args, "mode", "smart") == "smart" and spec["kind"] in ("video", "mp3"):
+            res = cut_one_smart(entry, plan, args, spec, target,
+                                replace_mode=replace_mode, metadata=metadata)
+            if res.get("status") != "fallback":
+                return res
+            print(f"  [smart copy unavailable -> exact re-encode] {res.get('error')}")
+        enc = encoder if encoder is not None else (
+            resolve_encoder(getattr(args, "encoder", "auto")) if spec["kind"] == "video" else "x264"
+        )
+        return cut_one_exact(entry, plan, args, enc, target=target,
+                             replace_mode=replace_mode, metadata=metadata,
+                             show_progress=show_progress)
 
 
 def _disk_cap(plans: list[dict], max_w: int) -> int:
@@ -902,23 +917,24 @@ def run_cut_command(args) -> int:
             msg = f"Free space on {d}\\: {free / 1e9:.1f} GB | max single-file temp on this drive ~{temp_need / 1e9:.2f} GB"
             print(msg + ("  [WARNING: some files may fall back to re-encode or fail]" if warn else ""))
 
-    # write cut plan csv
+    # write cut plan csv atomically
     plan_csv = REPORTS_DIR / "cut_plan.csv"
-    with open(plan_csv, "w", encoding="utf-8-sig", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["n", "path", "duration_s", "keep_s", "cut_s", "cut_hms", "cut_pct", "gaps_cut",
-                    "target", "mode", "est_out_mb", "source_mb", "status_note"])
-        for i, p in enumerate(all_plans, 1):
-            e, plan = p["entry"], p["plan"]
-            note = ""
-            if p["target"].exists() and not args.in_place and not args.overwrite:
-                note = "output already exists (will skip)"
-            w.writerow([
-                i, e["path"], f"{float(e['duration']):.2f}", f"{p['expected_keep']:.2f}",
-                f"{plan['cut_seconds']:.2f}", fmt_hms(plan["cut_seconds"]), f"{plan['cut_pct']:.2f}",
-                len(plan["cuts"]), str(p["target"]), "in_place" if args.in_place else "out_dir",
-                round(p["est_out"] / 1e6, 1), round(p["src_size"] / 1e6, 1), note,
-            ])
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["n", "path", "duration_s", "keep_s", "cut_s", "cut_hms", "cut_pct", "gaps_cut",
+                "target", "mode", "est_out_mb", "source_mb", "status_note"])
+    for i, p in enumerate(all_plans, 1):
+        e, plan = p["entry"], p["plan"]
+        note = ""
+        if p["target"].exists() and not args.in_place and not args.overwrite:
+            note = "output already exists (will skip)"
+        w.writerow([
+            i, e["path"], f"{float(e['duration']):.2f}", f"{p['expected_keep']:.2f}",
+            f"{plan['cut_seconds']:.2f}", fmt_hms(plan["cut_seconds"]), f"{plan['cut_pct']:.2f}",
+            len(plan["cuts"]), str(p["target"]), "in_place" if args.in_place else "out_dir",
+            round(p["est_out"] / 1e6, 1), round(p["src_size"] / 1e6, 1), note,
+        ])
+    write_text_atomic(plan_csv, buf.getvalue(), encoding="utf-8-sig")
     show = all_plans[:40]
     for i, p in enumerate(show, 1):
         e, plan = p["entry"], p["plan"]

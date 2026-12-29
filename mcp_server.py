@@ -45,7 +45,8 @@ mcp = FastMCP(
         "5. Execute only when intended: cut_silence(confirm=True) or cut_gaps(dry_run=False).\n"
         "Single-file cut_gaps supports optional ranges overrides (e.g. {\"1\": \"01:50:00-02:09:00\"}), "
         "keeps the untouched original as <stem> - old.<ext> ( - old2, ...), "
-        "and sets title metadata to the filename stem while preserving artist/contributors and other tags."
+        "and sets title metadata to the filename stem while preserving artist/contributors and other tags. "
+        "Cross-process file locks coordinate concurrent MCP/CLI/GUI writes safely."
     ),
 )
 

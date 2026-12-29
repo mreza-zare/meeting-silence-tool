@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import csv
 import html
+import io
 import os
 from collections import Counter
 
@@ -13,6 +14,7 @@ from st_core import (
     REPORTS_DIR,
     SCAN_ERRORS_FILE,
     build_plan,
+    file_lock,
     fmt_clock,
     fmt_hms,
     load_all_cache,
@@ -21,6 +23,7 @@ from st_core import (
     read_json,
     split_root,
     write_json,
+    write_text_atomic,
 )
 
 
@@ -357,7 +360,7 @@ def write_html(items, stats, params, errors, lang: str = DEFAULT_LANG) -> None:
 </body>
 </html>
 """
-    (REPORTS_DIR / "report.html").write_text(doc, encoding="utf-8")
+    write_text_atomic(REPORTS_DIR / "report.html", doc, encoding="utf-8")
 
 
 def generate_report(min_silence: float, pad: float, max_gap_peak_db=None, vad_threshold: float = 0.5,
@@ -365,6 +368,12 @@ def generate_report(min_silence: float, pad: float, max_gap_peak_db=None, vad_th
     lang = normalize_lang(lang)
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with file_lock("report", timeout=120.0):
+        return _generate_report_unlocked(min_silence, pad, max_gap_peak_db, vad_threshold, lang)
+
+
+def _generate_report_unlocked(min_silence: float, pad: float, max_gap_peak_db=None,
+                              vad_threshold: float = 0.5, lang: str = DEFAULT_LANG) -> dict:
     items = collect_items(min_silence, pad, max_gap_peak_db)
     errors = read_json(SCAN_ERRORS_FILE, {}) or {}
 
@@ -421,43 +430,45 @@ def generate_report(min_silence: float, pad: float, max_gap_peak_db=None, vad_th
     })
 
     # CSV summary
-    with open(REPORTS_DIR / "silence_summary.csv", "w", encoding="utf-8-sig", newline="") as f:
-        w = csv.writer(f)
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow([
+        "path", "root", "relpath", "duration_s", "duration_hms", "size_mb",
+        "has_video", "width", "height", "fps", "video_codec", "audio_codec",
+        "audio_bitrate_kbps", "noise_floor_db", "speech_s",
+        "cut_s", "cut_hms", "cut_pct", "keep_s", "keep_hms", "gaps_count", "status",
+    ])
+    for it in items:
+        e, p = it["entry"], it["plan"]
         w.writerow([
-            "path", "root", "relpath", "duration_s", "duration_hms", "size_mb",
-            "has_video", "width", "height", "fps", "video_codec", "audio_codec",
-            "audio_bitrate_kbps", "noise_floor_db", "speech_s",
-            "cut_s", "cut_hms", "cut_pct", "keep_s", "keep_hms", "gaps_count", "status",
+            e["path"], it["root"], it["relpath"], f"{p['duration']:.2f}", fmt_hms(p["duration"]),
+            f"{e['size'] / 1e6:.1f}", int(bool(e.get("has_video"))), e.get("width", 0), e.get("height", 0),
+            e.get("fps", 0), e.get("video_codec", ""), e.get("audio_codec", ""),
+            round((e.get("audio_bitrate") or 0) / 1000), e.get("noise_floor_db"),
+            f"{p['speech_seconds']:.2f}", f"{p['cut_seconds']:.2f}", fmt_hms(p["cut_seconds"]),
+            f"{p['cut_pct']:.2f}", f"{p['keep_seconds']:.2f}", fmt_hms(p["keep_seconds"]),
+            p["gaps_count"], p["status"],
         ])
-        for it in items:
-            e, p = it["entry"], it["plan"]
-            w.writerow([
-                e["path"], it["root"], it["relpath"], f"{p['duration']:.2f}", fmt_hms(p["duration"]),
-                f"{e['size'] / 1e6:.1f}", int(bool(e.get("has_video"))), e.get("width", 0), e.get("height", 0),
-                e.get("fps", 0), e.get("video_codec", ""), e.get("audio_codec", ""),
-                round((e.get("audio_bitrate") or 0) / 1000), e.get("noise_floor_db"),
-                f"{p['speech_seconds']:.2f}", f"{p['cut_seconds']:.2f}", fmt_hms(p["cut_seconds"]),
-                f"{p['cut_pct']:.2f}", f"{p['keep_seconds']:.2f}", fmt_hms(p["keep_seconds"]),
-                p["gaps_count"], p["status"],
-            ])
+    write_text_atomic(REPORTS_DIR / "silence_summary.csv", buf.getvalue(), encoding="utf-8-sig")
 
     # CSV intervals
-    with open(REPORTS_DIR / "silence_intervals.csv", "w", encoding="utf-8-sig", newline="") as f:
-        w = csv.writer(f)
-        w.writerow([
-            "path", "relpath", "index", "start_s", "end_s", "start_hms", "end_hms",
-            "length_s", "length_hms", "peak_db", "mean_db",
-            "cut_start_s", "cut_end_s", "cut_length_s", "cut_length_hms", "cut", "protected",
-        ])
-        for it in items:
-            e, p = it["entry"], it["plan"]
-            for j, n in enumerate(p["notes"], 1):
-                w.writerow([
-                    e["path"], it["relpath"], j, f"{n['start']:.3f}", f"{n['end']:.3f}",
-                    fmt_clock(n["start"]), fmt_clock(n["end"]), f"{n['length']:.3f}", fmt_hms(n["length"]),
-                    n["peak_db"], n["mean_db"], f"{n['cut_start']:.3f}", f"{n['cut_end']:.3f}",
-                    f"{n['cut_length']:.3f}", fmt_hms(n["cut_length"]), int(n["cut"]), int(n["protected"]),
-                ])
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow([
+        "path", "relpath", "index", "start_s", "end_s", "start_hms", "end_hms",
+        "length_s", "length_hms", "peak_db", "mean_db",
+        "cut_start_s", "cut_end_s", "cut_length_s", "cut_length_hms", "cut", "protected",
+    ])
+    for it in items:
+        e, p = it["entry"], it["plan"]
+        for j, n in enumerate(p["notes"], 1):
+            w.writerow([
+                e["path"], it["relpath"], j, f"{n['start']:.3f}", f"{n['end']:.3f}",
+                fmt_clock(n["start"]), fmt_clock(n["end"]), f"{n['length']:.3f}", fmt_hms(n["length"]),
+                n["peak_db"], n["mean_db"], f"{n['cut_start']:.3f}", f"{n['cut_end']:.3f}",
+                f"{n['cut_length']:.3f}", fmt_hms(n["cut_length"]), int(n["cut"]), int(n["protected"]),
+            ])
+    write_text_atomic(REPORTS_DIR / "silence_intervals.csv", buf.getvalue(), encoding="utf-8-sig")
 
     write_html(items, stats, params, errors, lang=lang)
     return stats

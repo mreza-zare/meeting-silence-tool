@@ -585,6 +585,7 @@ class MainWindow(QMainWindow):
         self._gap_overrides: dict[str, dict[int, tuple[float, float]]] = {}
         self._discover_token = 0
         self._discover_threads: list[_DiscoverThread] = []
+        self._report_sig: tuple[int, int] | None = None
 
         self.setWindowTitle(self._tr("app_title"))
         if ICON_PATH.is_file():
@@ -603,6 +604,11 @@ class MainWindow(QMainWindow):
         self._apply_direction()
         self._apply_theme()
         self._restore_settings()
+        # Poll report.json signature so atomic os.replace updates from MCP/CLI always refresh.
+        self._watch_timer = QTimer(self)
+        self._watch_timer.setInterval(2000)
+        self._watch_timer.timeout.connect(self._poll_report_changes)
+        self._watch_timer.start()
         self.load_report(sync_spin=True)
 
     def _color(self, key: str) -> QColor:
@@ -1312,8 +1318,27 @@ class MainWindow(QMainWindow):
                 self.gaps_table.blockSignals(False)
                 self._update_gap_selection()
 
+    def _current_report_sig(self) -> tuple[int, int] | None:
+        try:
+            st = os.stat(REPORT_JSON)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _poll_report_changes(self) -> None:
+        sig = self._current_report_sig()
+        if sig == self._report_sig:
+            return
+        if self._report_proc is not None:
+            return
+        skip = set(self._cut_jobs) | {j["key"] for j in self._cut_queue} | self._just_cut_keys
+        self.load_report(preserve_selection=True, skip_gaps_for=(skip or None))
+        if not self.running and not self._cut_busy() and sig is not None:
+            self.status_label.setText(self._tr("status_report_reloaded"))
+
     def load_report(self, sync_spin: bool = False, preserve_selection: bool = False,
                     skip_gaps_for: set[str] | None = None) -> None:
+        self._report_sig = self._current_report_sig()
         data = read_json(REPORT_JSON) if REPORT_JSON.is_file() else None
         self.report = data if isinstance(data, dict) else None
         if self.report is None:
@@ -2433,6 +2458,7 @@ class MainWindow(QMainWindow):
             self._report_dirty = False
             self._kill_proc_tree()
             self._kill_all_cut_procs()
+        self._watch_timer.stop()
         for th in list(self._discover_threads):
             th.wait(500)
         self._save_settings()

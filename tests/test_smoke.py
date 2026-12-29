@@ -804,6 +804,85 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(tags2.get("title"), "Trim Clean")
         self.assertEqual(tags2.get("artist"), "Speaker X")
 
+    def test_cross_process_file_lock_error_merge_and_media_busy(self) -> None:
+        # 1) Atomic write preserves CRLF without doubling and cleans temp files.
+        csv_path = self.work / "sample.csv"
+        st_core.write_text_atomic(csv_path, "a,b\r\n1,2\r\n", encoding="utf-8-sig")
+        self.assertEqual(csv_path.read_bytes(), b"\xef\xbb\xbfa,b\r\n1,2\r\n")
+        self.assertEqual(list(self.work.glob("*.tmp")), [])
+
+        # 2) Real cross-process lock exclusion (parent holds lock while child tries non-blocking).
+        probe_code = (
+            "import pathlib, sys\n"
+            f"sys.path.insert(0, {str(REPO)!r})\n"
+            "import st_core\n"
+            f"st_core.REPORTS_DIR = pathlib.Path({str(st_core.REPORTS_DIR)!r})\n"
+            "try:\n"
+            "    with st_core.file_lock('probe', timeout=0.0):\n"
+            "        print('ACQUIRED')\n"
+            "except TimeoutError:\n"
+            "    print('BUSY')\n"
+        )
+        with st_core.file_lock("probe", timeout=1.0):
+            r_busy = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, check=True)
+            self.assertEqual(r_busy.stdout.strip(), "BUSY")
+        r_ok = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, check=True)
+        self.assertEqual(r_ok.stdout.strip(), "ACQUIRED")
+
+        # 3) scan_errors delta merge preserves unrelated session errors.
+        st_core.write_json(st_core.SCAN_ERRORS_FILE, {
+            "a.mp4": {"error": "old-a"},
+            "b.mp4": {"error": "old-b"},
+        })
+        merged = st_core.update_scan_errors({"a.mp4"}, {"c.mp4": {"error": "new-c"}})
+        self.assertEqual(set(merged), {"b.mp4", "c.mp4"})
+
+        # 4) Holding the media lock blocks concurrent cut_one on the same file.
+        clip = self.work / "locked.mp3"
+        clip.write_bytes(b"0" * 32)
+        entry = {"path": str(clip), "duration": 12.0, "size": 32, "has_video": False, "has_audio": True}
+        plan = {"status": "ok", "duration": 12.0, "notes": [], "cuts": [[3.0, 9.0]],
+                "cut_seconds": 6.0, "keep_seconds": 6.0, "speech_seconds": 6.0, "cut_pct": 50.0, "gaps_count": 1}
+        args = SimpleNamespace(
+            in_place=True, out_dir=None, overwrite=True, mode="smart",
+            encoder="auto", quality=21, min_silence=5.0, pad=0.4,
+        )
+        with st_core.file_lock(f"media_{st_core.cache_key(str(clip))}", timeout=1.0):
+            res = st_cut.cut_one(entry, plan, args, None)
+        self.assertEqual(res["status"], "fail")
+        self.assertIn("another instance", res["error"])
+
+    def test_gui_auto_reloads_external_report_change(self) -> None:
+        from PyQt5.QtWidgets import QApplication
+        import gui.app as gui_app
+
+        _ = QApplication.instance() or QApplication([])
+        orig_gui_rep = (gui_app.REPORTS_DIR, gui_app.REPORT_JSON, gui_app.REPORT_HTML)
+        gui_app.REPORTS_DIR = st_report.REPORTS_DIR
+        gui_app.REPORT_JSON = st_report.REPORTS_DIR / "report.json"
+        gui_app.REPORT_HTML = st_report.REPORTS_DIR / "report.html"
+        try:
+            win = gui_app.MainWindow()
+            self.assertIsNone(win.report)
+            f1 = self.work / "ext.mp4"
+            f1.write_bytes(b"1")
+            st_core.save_cache_entry({
+                "v": st_core.CACHE_VERSION, "ok": True, "key": "ext1", "path": str(f1),
+                "size": 1000, "mtime": 1.0, "duration": 900.0, "has_video": True, "has_audio": True,
+                "video_codec": "h264", "audio_codec": "aac", "width": 640, "height": 360, "fps": 24.0,
+                "audio_bitrate": 128000, "noise_floor_db": -60.0,
+                "speech_intervals": [[0.0, 200.0], [700.0, 900.0]], "speech_seconds": 400.0,
+                "gaps": [[200.0, 700.0, -70.0, -60.0]],
+            })
+            st_report.generate_report(300.0, 0.4, lang="en")
+            win._poll_report_changes()
+            self.assertIsNotNone(win.report)
+            self.assertEqual(win.val_files.text(), "1")
+            self.assertEqual(win.status_label.text(), st_i18n.t("status_report_reloaded", win.lang))
+            win.close()
+        finally:
+            gui_app.REPORTS_DIR, gui_app.REPORT_JSON, gui_app.REPORT_HTML = orig_gui_rep
+
 
 if __name__ == "__main__":
     unittest.main()
