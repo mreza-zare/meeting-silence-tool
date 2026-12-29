@@ -540,18 +540,31 @@ class _GapRangeDialog(QDialog):
         self.accept()
 
 
+def _safe_rel_dir(full: str, folder: str) -> str:
+    if not folder:
+        return ""
+    try:
+        return os.path.dirname(os.path.relpath(full, folder))
+    except ValueError:
+        return os.path.dirname(full)
+
+
 class _DiscoverThread(QThread):
     """Run folder discovery off the UI thread so large or network drives stay responsive."""
     done = pyqtSignal(int, str, list)
 
-    def __init__(self, token: int, folder: str, parent=None):
+    def __init__(self, token: int, folder: str, follow_shortcuts: bool = True, parent=None):
         super().__init__(parent)
         self.token = token
         self.folder = folder
+        self.follow_shortcuts = bool(follow_shortcuts)
 
     def run(self) -> None:
         try:
-            files = [str(p) for p in discover([self.folder])] if self.folder and Path(self.folder).is_dir() else []
+            files = (
+                [str(p) for p in discover([self.folder], follow_shortcuts=self.follow_shortcuts)]
+                if self.folder and Path(self.folder).is_dir() else []
+            )
         except Exception:
             files = []
         self.done.emit(self.token, self.folder, files)
@@ -760,6 +773,8 @@ class MainWindow(QMainWindow):
         self.select_all_btn.setToolTip(self._tr("gui_select_all_tip"))
         self.select_none_btn.setText(self._tr("gui_select_none"))
         self.select_none_btn.setToolTip(self._tr("gui_select_none_tip"))
+        self.follow_shortcuts_cb.setText(self._tr("gui_follow_shortcuts"))
+        self.follow_shortcuts_cb.setToolTip(self._tr("gui_follow_shortcuts_tip"))
         self.input_table.setHorizontalHeaderLabels([
             self._tr("gui_input_col_sel"), self._tr("gui_input_col_name"), self._tr("gui_input_col_sub"),
         ])
@@ -807,7 +822,7 @@ class MainWindow(QMainWindow):
                     name_item.setText(self._wrap_ltr(os.path.basename(full)))
                 sub_item = self.input_table.item(r, 2)
                 if sub_item is not None:
-                    rel_dir = os.path.dirname(os.path.relpath(full, folder)) if folder else ""
+                    rel_dir = _safe_rel_dir(full, folder)
                     sub_item.setText(self._wrap_ltr(rel_dir) if rel_dir else "—")
             self.input_table.blockSignals(False)
             self._update_checked_count()
@@ -965,6 +980,11 @@ class MainWindow(QMainWindow):
         self.select_all_btn.setEnabled(False)
         self.select_none_btn.setEnabled(False)
         bar.addWidget(self.select_none_btn)
+        self.follow_shortcuts_cb = QCheckBox(self._tr("gui_follow_shortcuts"))
+        self.follow_shortcuts_cb.setChecked(True)
+        self.follow_shortcuts_cb.setToolTip(self._tr("gui_follow_shortcuts_tip"))
+        self.follow_shortcuts_cb.toggled.connect(self._on_follow_shortcuts_toggled)
+        bar.addWidget(self.follow_shortcuts_cb)
         self.checked_count_label = QLabel("", objectName="muted")
         bar.addWidget(self.checked_count_label)
         bar.addStretch(1)
@@ -1167,15 +1187,27 @@ class MainWindow(QMainWindow):
         self.keep_old_cb.blockSignals(True)
         self.keep_old_cb.setChecked(keep_old)
         self.keep_old_cb.blockSignals(False)
+        raw_sc = self.settings.value("follow_shortcuts", True)
+        follow_sc = raw_sc if isinstance(raw_sc, bool) else str(raw_sc).strip().lower() not in ("false", "0", "no")
+        self.follow_shortcuts_cb.blockSignals(True)
+        self.follow_shortcuts_cb.setChecked(follow_sc)
+        self.follow_shortcuts_cb.blockSignals(False)
         folder = self.settings.value("last_folder", "")
         if folder and Path(str(folder)).is_dir():
             self._set_folder(str(folder))
+
+    def _on_follow_shortcuts_toggled(self, checked: bool) -> None:
+        self.settings.setValue("follow_shortcuts", bool(checked))
+        folder = self.path_edit.text().strip()
+        if not self.running and folder and Path(folder).is_dir():
+            self._set_folder(folder)
 
     def _save_settings(self) -> None:
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("min_minutes", self.spin_min.value())
         self.settings.setValue("last_folder", self.path_edit.text().strip())
         self.settings.setValue("keep_old_backup", self.keep_old_cb.isChecked())
+        self.settings.setValue("follow_shortcuts", self.follow_shortcuts_cb.isChecked())
 
     def _set_folder(self, folder: str, *, sync: bool = False) -> None:
         folder = os.path.normpath(folder)
@@ -1187,12 +1219,16 @@ class MainWindow(QMainWindow):
         if self.report is not None:
             self._update_summary()
             self._populate_files()
+        follow_sc = self.follow_shortcuts_cb.isChecked()
         if sync:
-            files = [str(p) for p in discover([folder])] if folder and Path(folder).is_dir() else []
+            files = (
+                [str(p) for p in discover([folder], follow_shortcuts=follow_sc)]
+                if folder and Path(folder).is_dir() else []
+            )
             self._on_discover_done(token, folder, files)
             return
         self.status_label.setText(self._tr("status_scanning_search"))
-        th = _DiscoverThread(token, folder, self)
+        th = _DiscoverThread(token, folder, follow_shortcuts=follow_sc, parent=self)
         self._discover_threads.append(th)
         th.done.connect(self._on_discover_done)
         th.finished.connect(lambda t=th: self._discover_threads.remove(t) if t in self._discover_threads else None)
@@ -1234,7 +1270,7 @@ class MainWindow(QMainWindow):
             name_item.setFont(fnt)
             self.input_table.setItem(r, 1, name_item)
 
-            rel_dir = os.path.dirname(os.path.relpath(full, folder))
+            rel_dir = _safe_rel_dir(full, folder)
             sub_item = QTableWidgetItem(self._wrap_ltr(rel_dir) if rel_dir else "—")
             sub_item.setToolTip(full)
             sub_item.setForeground(self._color("muted"))
@@ -2235,6 +2271,7 @@ class MainWindow(QMainWindow):
         self.browse_btn.setEnabled(not running)
         self.spin_min.setEnabled(not running)
         self.lang_combo.setEnabled(not running)
+        self.follow_shortcuts_cb.setEnabled(not running)
         self.start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         self._update_checked_count()

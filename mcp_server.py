@@ -187,11 +187,12 @@ def get_status(check_nvenc: bool = False) -> dict[str, Any]:
 def discover_media(
     paths: list[str] | None = None,
     limit: int = 200,
+    follow_shortcuts: bool = True,
 ) -> dict[str, Any]:
     """List scannable media files in the given folders/files (or MEETING_SILENCE_ROOTS).
 
     Read-only. Shows whether each file already has a valid cache entry at the
-    default VAD threshold.
+    default VAD threshold. Follows Windows .lnk shortcuts by default.
     """
     roots = list(paths) if paths else list(st_core.DEFAULT_ROOTS)
     if not roots:
@@ -200,7 +201,7 @@ def discover_media(
             "error": "No input paths provided and MEETING_SILENCE_ROOTS is not set.",
             "files": [],
         }
-    files = st_core.discover(roots)
+    files = st_core.discover(roots, follow_shortcuts=follow_shortcuts)
     items: list[dict[str, Any]] = []
     total_bytes = 0
     cached_count = 0
@@ -243,13 +244,14 @@ def scan_media(
     max_gap_peak_db: float | None = None,
     workers: int = 0,
     force: bool = False,
+    follow_shortcuts: bool = True,
     lang: Literal["en", "fa", "ar"] = "en",
 ) -> dict[str, Any]:
     """Run Silero VAD analysis on folders/files, update cache, and rebuild reports.
 
     Uses automatic worker sizing when workers=0 (physical CPU cores capped by free RAM).
-    Already-cached files are skipped unless force=True. Durations accept seconds
-    ("300") or suffixes ("5m", "30m", "0.4s", "400ms").
+    Already-cached files are skipped unless force=True. Follows Windows .lnk
+    shortcuts by default. Durations accept seconds ("300") or suffixes ("5m", "30m", "0.4s", "400ms").
     """
     if not (0.0 < float(threshold) < 1.0):
         raise ValueError("threshold must be between 0 and 1 (exclusive)")
@@ -262,6 +264,8 @@ def scan_media(
     ]
     if force:
         cmd.append("--force")
+    if not follow_shortcuts:
+        cmd.append("--no-shortcuts")
     _append_common_args(cmd, min_silence, pad, max_gap_peak_db, lang)
     if paths:
         cmd.extend(paths)

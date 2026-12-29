@@ -47,6 +47,37 @@ from st_core import (
 _LOG_LOCK = threading.Lock()
 _ENCODER_LOCK = threading.Lock()
 _NVENC_OK: bool | None = None
+_FILTER_FILE_FLAGS: dict[str, str] = {}
+
+
+def _filter_complex_file_flag(ffmpeg_bin: str) -> str:
+    """Use FFmpeg 7+/9+ -/filter_complex when supported, else legacy -filter_complex_script."""
+    cached = _FILTER_FILE_FLAGS.get(ffmpeg_bin)
+    if cached:
+        return cached
+    flag = "-filter_complex_script"
+    probe_path = None
+    try:
+        fd, probe_path = tempfile.mkstemp(prefix="ms_ffprobe_", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
+            fh.write("[0:a:0]anull")
+        r = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin",
+             "-f", "lavfi", "-i", "anullsrc=d=0.02", "-/filter_complex", probe_path, "-f", "null", "-"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
+        )
+        if r.returncode == 0:
+            flag = "-/filter_complex"
+    except Exception:
+        flag = "-filter_complex_script"
+    finally:
+        if probe_path:
+            try:
+                os.unlink(probe_path)
+            except OSError:
+                pass
+    _FILTER_FILE_FLAGS[ffmpeg_bin] = flag
+    return flag
 
 
 def append_cut_log(record: dict) -> None:
@@ -488,8 +519,9 @@ def cut_one_exact(entry: dict, plan: dict, args, encoder: str, *,
     started = time.time()
     use_seek = _should_seek_inputs(duration, segs)
     try:
+        ffmpeg_bin = find_bin("ffmpeg")
         cmd = [
-            find_bin("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostats", "-nostdin", "-y",
+            ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostats", "-nostdin", "-y",
             "-progress", "pipe:1",
         ]
         if use_seek:
@@ -500,7 +532,7 @@ def cut_one_exact(entry: dict, plan: dict, args, encoder: str, *,
         else:
             cmd += ["-i", src]
             filter_tmp.write_text(build_filter(segs, spec["kind"] == "video"), encoding="ascii")
-        cmd += ["-filter_complex_script", str(filter_tmp)]
+        cmd += [_filter_complex_file_flag(ffmpeg_bin), str(filter_tmp)]
         if spec["kind"] == "video":
             cmd += ["-map", "[vout]", "-map", "[aout]"]
         else:

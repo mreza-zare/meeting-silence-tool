@@ -103,7 +103,7 @@ def cmd_scan(args) -> int:
               "`python silence_tool.py scan \"D:\\Meetings\"`, or set MEETING_SILENCE_ROOTS "
               "(folders separated by ';').")
         return 1
-    files = discover(roots)
+    files = discover(roots, follow_shortcuts=not getattr(args, "no_shortcuts", False))
     if not files:
         print("No media files found in the given paths.")
         return 1
@@ -269,6 +269,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="parallel analysis processes; 0 (default) = auto: physical CPU cores, "
                          "capped by free RAM and number of pending files")
     sp.add_argument("--force", action="store_true", help="ignore cached results and analyze again")
+    sp.add_argument("--no-shortcuts", action="store_true",
+                    help="do not follow Windows .lnk shortcuts to files or folders")
     add_common(sp)
     sp.set_defaults(func=cmd_scan)
 

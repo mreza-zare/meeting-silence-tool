@@ -222,6 +222,7 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(rc, 1)  # second colliding source cleanly fails instead of racing
         log_txt = (st_cut.LOGS_DIR / "cut_run.log").read_text(encoding="utf-8")
         self.assertIn("collides", log_txt)
+        self.assertIn("OK ", log_txt)
         self.assertNotEqual(st_core.cache_key(str(a1))[:8], st_core.cache_key(str(a2))[:8])
 
     def test_smart_preserves_metadata_and_normalizes_start_time(self) -> None:
@@ -287,6 +288,8 @@ class SmokeTests(unittest.TestCase):
         prev_theme = settings.value("theme")
         had_keep_old = settings.contains("keep_old_backup")
         prev_keep_old = settings.value("keep_old_backup")
+        had_follow_sc = settings.contains("follow_shortcuts")
+        prev_follow_sc = settings.value("follow_shortcuts")
         orig_vlc = gui_app._VLC_CACHE
         orig_gui_rep = (gui_app.REPORTS_DIR, gui_app.REPORT_JSON, gui_app.REPORT_HTML)
         gui_app.REPORTS_DIR = st_report.REPORTS_DIR
@@ -297,16 +300,22 @@ class SmokeTests(unittest.TestCase):
             settings.remove("min_minutes")
             settings.remove("theme")
             settings.remove("keep_old_backup")
+            settings.remove("follow_shortcuts")
             gui_app.REPORT_JSON.unlink(missing_ok=True)
             win = gui_app.MainWindow()
             self.assertEqual(st_core.DEFAULT_MIN_SILENCE, 300.0)
             self.assertEqual(win.spin_min.value(), 5)
             self.assertEqual(win.theme, "dark")
             self.assertTrue(win.keep_old_cb.isChecked())
+            self.assertTrue(win.follow_shortcuts_cb.isChecked())
             win.keep_old_cb.setChecked(False)
             self.assertFalse(settings.value("keep_old_backup", type=bool))
             win.keep_old_cb.setChecked(True)
             self.assertTrue(settings.value("keep_old_backup", type=bool))
+            win.follow_shortcuts_cb.setChecked(False)
+            self.assertFalse(settings.value("follow_shortcuts", type=bool))
+            win.follow_shortcuts_cb.setChecked(True)
+            self.assertTrue(settings.value("follow_shortcuts", type=bool))
             self.assertIsInstance(win.lang_combo.itemDelegate(), gui_app._ComboPopupDelegate)
             st_report.generate_report(300.0, 0.4, lang="en")
             win._set_folder(str(media_dir), sync=True)
@@ -377,6 +386,10 @@ class SmokeTests(unittest.TestCase):
                 settings.setValue("keep_old_backup", prev_keep_old)
             else:
                 settings.remove("keep_old_backup")
+            if had_follow_sc:
+                settings.setValue("follow_shortcuts", prev_follow_sc)
+            else:
+                settings.remove("follow_shortcuts")
         _ = app  # keep ref alive during test
 
     def test_unique_old_path_and_discover_skips_old_backups(self) -> None:
@@ -852,6 +865,61 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(res["status"], "fail")
         self.assertIn("another instance", res["error"])
 
+    def test_filter_complex_file_flag_fallback(self) -> None:
+        st_cut._FILTER_FILE_FLAGS.pop("fake-old-ffmpeg", None)
+        with mock.patch.object(st_cut.subprocess, "run", return_value=SimpleNamespace(returncode=1)):
+            self.assertEqual(st_cut._filter_complex_file_flag("fake-old-ffmpeg"), "-filter_complex_script")
+        st_cut._FILTER_FILE_FLAGS.pop("fake-old-ffmpeg", None)
+        if _has_ffmpeg():
+            ff = st_core.find_bin("ffmpeg")
+            st_cut._FILTER_FILE_FLAGS.pop(ff, None)
+            self.assertEqual(st_cut._filter_complex_file_flag(ff), "-/filter_complex")
+
+    def test_discover_follows_lnk_shortcuts_with_cycle_guard(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows .lnk shortcuts only")
+        root = self.work / "root"
+        ext_dir = self.work / "ext_dir"
+        root.mkdir()
+        ext_dir.mkdir()
+        direct = root / "direct.mp4"
+        direct.write_bytes(b"1")
+        linked_file = self.work / "outside.mp3"
+        linked_file.write_bytes(b"2")
+        linked_old = self.work / "outside - old.mp3"
+        linked_old.write_bytes(b"old")
+        in_ext = ext_dir / "nested.mp4"
+        in_ext.write_bytes(b"3")
+
+        pairs = [
+            (root / "file_link.lnk", linked_file),
+            (root / "old_link.lnk", linked_old),
+            (root / "dir_link.lnk", ext_dir),
+            (ext_dir / "cycle.lnk", root),
+            (root / "broken.lnk", self.work / "missing.mp4"),
+        ]
+        ps = (
+            "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); "
+            "$raw = [Console]::In.ReadToEnd() | ConvertFrom-Json; "
+            "$items = if ($raw -is [array]) { $raw } else { @($raw) }; "
+            "$sh = New-Object -ComObject WScript.Shell; "
+            "foreach ($it in $items) { "
+            "  $sc = $sh.CreateShortcut([string]$it.lnk); "
+            "  $sc.TargetPath = [string]$it.target; "
+            "  $sc.Save() "
+            "}"
+        )
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            input=json.dumps([{"lnk": str(a), "target": str(b)} for a, b in pairs]).encode("utf-8"),
+            check=True, capture_output=True,
+        )
+
+        with_sc = {Path(p).name for p in st_core.discover([str(root)], follow_shortcuts=True)}
+        self.assertEqual(with_sc, {"direct.mp4", "outside.mp3", "nested.mp4"})
+        no_sc = {Path(p).name for p in st_core.discover([str(root)], follow_shortcuts=False)}
+        self.assertEqual(no_sc, {"direct.mp4"})
+
     def test_gui_auto_reloads_external_report_change(self) -> None:
         from PyQt5.QtWidgets import QApplication
         import gui.app as gui_app
@@ -861,8 +929,10 @@ class SmokeTests(unittest.TestCase):
         gui_app.REPORTS_DIR = st_report.REPORTS_DIR
         gui_app.REPORT_JSON = st_report.REPORTS_DIR / "report.json"
         gui_app.REPORT_HTML = st_report.REPORTS_DIR / "report.html"
+        win = None
         try:
             win = gui_app.MainWindow()
+            win.folder_only_cb.setChecked(False)
             self.assertIsNone(win.report)
             f1 = self.work / "ext.mp4"
             f1.write_bytes(b"1")
@@ -879,8 +949,9 @@ class SmokeTests(unittest.TestCase):
             self.assertIsNotNone(win.report)
             self.assertEqual(win.val_files.text(), "1")
             self.assertEqual(win.status_label.text(), st_i18n.t("status_report_reloaded", win.lang))
-            win.close()
         finally:
+            if win is not None:
+                win.close()
             gui_app.REPORTS_DIR, gui_app.REPORT_JSON, gui_app.REPORT_HTML = orig_gui_rep
 
 

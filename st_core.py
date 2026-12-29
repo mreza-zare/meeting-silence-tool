@@ -479,33 +479,123 @@ def is_old_backup(path: str) -> bool:
     return bool(_OLD_BACKUP_RE.search(Path(path).stem))
 
 
-def discover(roots: list[str]) -> list[str]:
-    found = []
-    seen = set()
+def _resolve_lnk_targets(lnk_paths: list[str]) -> dict[str, str]:
+    """Batch-resolve Windows .lnk shortcut targets via PowerShell WScript.Shell."""
+    if os.name != "nt" or not lnk_paths:
+        return {}
+    # Pass paths via UTF-8 stdin JSON to avoid command injection and preserve Unicode paths.
+    ps = (
+        "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); "
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+        "$raw = [Console]::In.ReadToEnd() | ConvertFrom-Json; "
+        "$paths = if ($raw -is [array]) { $raw } else { @($raw) }; "
+        "$sh = New-Object -ComObject WScript.Shell; "
+        "$out = @{}; "
+        "foreach ($p in $paths) { "
+        "  try { $t = $sh.CreateShortcut([string]$p).TargetPath; "
+        "        if ($t) { $out[[string]$p] = [string]$t } } catch {} "
+        "}; "
+        "$out | ConvertTo-Json -Compress"
+    )
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            input=json.dumps(lnk_paths, ensure_ascii=False).encode("utf-8"),
+            capture_output=True, timeout=30,
+        )
+        if r.returncode != 0 or not r.stdout:
+            return {}
+        data = json.loads(r.stdout.decode("utf-8", "replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def discover(roots: list[str], follow_shortcuts: bool = True) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    visited_dirs: set[str] = set()
+    pending_dirs: list[str] = []
+    pending_lnks: list[str] = []
+    seen_lnks: set[str] = set()
+
+    def _add_file(path: str, *, allow_old: bool = False) -> None:
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in MEDIA_EXTS:
+            return
+        if not allow_old and is_old_backup(path):
+            return
+        ap = os.path.abspath(path)
+        k = os.path.normcase(os.path.realpath(ap))
+        if k not in seen:
+            seen.add(k)
+            found.append(ap)
+
+    def _queue_lnk(path: str) -> None:
+        ap = os.path.abspath(path)
+        k = os.path.normcase(os.path.realpath(ap))
+        if k not in seen_lnks:
+            seen_lnks.add(k)
+            pending_lnks.append(ap)
+
     for root in roots:
         root = os.path.abspath(root)
         if os.path.isfile(root):
             if os.path.splitext(root)[1].lower() in MEDIA_EXTS:
-                k = os.path.normcase(root)
-                if k not in seen:
-                    seen.add(k)
-                    found.append(root)
+                _add_file(root, allow_old=True)
+            elif follow_shortcuts and root.lower().endswith(".lnk"):
+                _queue_lnk(root)
             continue
         if not os.path.isdir(root):
             print(f"[warn] path not found: {root}")
             continue
-        for dp, dn, fn in os.walk(root):
-            dn[:] = [
-                d for d in dn
-                if not d.startswith(".") and d not in ("$RECYCLE.BIN", "System Volume Information")
-            ]
-            for f in fn:
-                if os.path.splitext(f)[1].lower() in MEDIA_EXTS and not is_old_backup(f):
-                    full = os.path.join(dp, f)
-                    k = os.path.normcase(os.path.abspath(full))
-                    if k not in seen:
-                        seen.add(k)
-                        found.append(full)
+        pending_dirs.append(root)
+
+    while pending_dirs or pending_lnks:
+        dirs_batch, pending_dirs = pending_dirs, []
+        for d in dirs_batch:
+            dk = os.path.normcase(os.path.realpath(d))
+            if dk in visited_dirs:
+                continue
+            for dp, dn, fn in os.walk(d):
+                dpk = os.path.normcase(os.path.realpath(dp))
+                if dpk in visited_dirs:
+                    dn[:] = []
+                    continue
+                visited_dirs.add(dpk)
+                dn[:] = [
+                    sub for sub in dn
+                    if not sub.startswith(".")
+                    and sub not in ("$RECYCLE.BIN", "System Volume Information")
+                    and os.path.normcase(os.path.realpath(os.path.join(dp, sub))) not in visited_dirs
+                ]
+                for f in fn:
+                    low = f.lower()
+                    ext = os.path.splitext(low)[1]
+                    if ext in MEDIA_EXTS and not is_old_backup(f):
+                        _add_file(os.path.join(dp, f))
+                    elif follow_shortcuts and ext == ".lnk":
+                        _queue_lnk(os.path.join(dp, f))
+
+        if follow_shortcuts and pending_lnks:
+            lnk_batch, pending_lnks = pending_lnks, []
+            targets = _resolve_lnk_targets(lnk_batch)
+            for lp in lnk_batch:
+                target = targets.get(lp) or ""
+                if not target:
+                    continue
+                if os.path.isfile(target):
+                    if target.lower().endswith(".lnk"):
+                        _queue_lnk(target)
+                    else:
+                        _add_file(target)
+                elif os.path.isdir(target):
+                    tk = os.path.normcase(os.path.realpath(target))
+                    if tk not in visited_dirs:
+                        pending_dirs.append(target)
+        else:
+            pending_lnks.clear()
+
     found.sort(key=natural_key)
     return found
 

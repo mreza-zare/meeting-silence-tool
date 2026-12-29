@@ -6,7 +6,7 @@ This tool analyzes recorded meeting audio and video files (such as Google Meet r
 
 Double-click **`MeetingSilenceTool.exe`** in the project folder. The default language is **English** and the default theme is **Dark**; use the **Language** dropdown and **☀ Light / ☾ Dark** button in the header to switch live between **English**, **فارسی (Persian)**, **العربية (Arabic)**, and dark/light themes:
 
-1. Click **Choose folder…** and pick your recordings folder (or drag and drop a folder into the window). Scannable audio/video files in that folder (recursively) appear in the **Files to scan** tab with checkboxes (all checked by default). Uncheck any files you want to skip, or use **Select all** / **Select none**.
+1. Click **Choose folder…** and pick your recordings folder (or drag and drop a folder into the window). Scannable audio/video files in that folder (recursively) appear in the **Files to scan** tab with checkboxes (all checked by default). **Include shortcuts (.lnk)** is checked by default so Windows shortcuts to media files or folders are followed automatically (cycle-safe, duplicates ignored); uncheck it to scan only real files inside the folder. Uncheck any files you want to skip, or use **Select all** / **Select none**.
 2. Set **Minimum silence** (default: 5 minutes).
 3. Click **Start scan**. Only checked files are analyzed. Progress is shown in the same window; if you click **Stop**, completed files remain cached and the next run resumes from there.
 4. In the **Results** tab, files with long silence and their gaps (start, end, length, cut range, peak level) are displayed. Each gap has a **▶ Play** button that opens the file at that exact start time in VLC (with seek bar, time display, and scrubbing; see **Troubleshooting**). All outputs are saved automatically in `reports/`: `report.html`, `silence_summary.csv`, `silence_intervals.csv`, and `report.json`. Use **Full report (HTML)** and **Reports folder** to open them.
@@ -181,6 +181,7 @@ python silence_tool.py cut-gaps "D:\Meetings\Session 03.mp4" --gaps 1,3 --ranges
 | `--lang en` | HTML report language: `en` (default), `fa` (Persian), or `ar` (Arabic) | `en` |
 | `--workers 0` | Parallel workers for `scan` and `cut`; `0` = auto (`scan`: physical cores capped by RAM; `cut`: audio up to physical cores, `exact` NVENC up to 2, `smart`/`x264` 1) | `0` (auto) |
 | `--force` | (`scan` only) Ignore cached results and re-analyze | off |
+| `--no-shortcuts` | (`scan` only) Do not follow Windows `.lnk` shortcuts to files or folders | off (follows shortcuts by default) |
 
 Rebuild the report with different settings (no rescan needed):
 
